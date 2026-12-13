@@ -1,0 +1,28 @@
+ComfyUI-Succy-Pack
+Copyright (c) 2026 Succubus Vyper — https://github.com/succubus-vyper/ComfyUI-Succy-Pack
+
+This program is free software: you can redistribute it and/or modify it under the terms of the
+GNU General Public License version 3 (see LICENSE), with the additional term below.
+
+ADDITIONAL TERM (GNU GPL version 3, section 7(b)) — it applies to every file of this program
+
+You must preserve the author attribution "Succubus Vyper" and the link
+https://github.com/succubus-vyper/ComfyUI-Succy-Pack in every copy and in every work based on
+this program: in the source files that carry it, in this NOTICE file, and in the Appropriate
+Legal Notices (README, about box or documentation) of any work that contains it, for example:
+    "Based on ComfyUI-Succy-Pack by Succubus Vyper — https://github.com/succubus-vyper/ComfyUI-Succy-Pack"
+
+LICENSING HISTORY
+
+- Version 0.1.0 and every earlier copy, up to and including the public release of 2026-11-09,
+  was published under the MIT License with attribution. Those copies keep that licence.
+- From version 0.2.0 on, the program is published under the GNU General Public License v3.0
+  with the additional term above.
+
+THIRD-PARTY CREDITS
+
+- Succy_H3/h3_hybrid.py: the finding that MiniMax H3 FL2VA and REF2VA differ mainly in the
+  adaln_proj weights comes from ComfyUI_MinimaxH3HybridLoader by Scott Mudge (MIT License),
+  https://github.com/scottmudge/ComfyUI_MinimaxH3HybridLoader. The code is our own.
+- Succy_Common/succy_image.py: the Sharp preview of a video latent is our own decoder for the
+  taehv architecture by madebyollin (MIT License), https://github.com/madebyollin/taehv.

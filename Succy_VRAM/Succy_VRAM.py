@@ -180,6 +180,9 @@ class Succy_CleanVram_Madafacca:
     SUCCY_CACHE = "none"  # SmartCache (D-231): cached by its inputs like any node: it cleans only when something before it ran again
     CATEGORY = "Succy Pack"
     OUTPUT_NODE = True
+    # D-482: it hands its input on untouched, None included: a Scene Bridge that leaves a scene in memory empty (D-468) may feed
+    # it (it cleans, the None goes on to a sampler that is never asked) and need not encode the scene for it
+    SUCCY_PASSES_NONE = True
 
     # No IS_CHANGED (D-231): a NaN here made every node after the cleaner run again on every Queue (the second KSampler resampled
     # for nothing). Cached by its inputs, it wakes up exactly when what comes before it ran again, and so does the phase after it.

@@ -15,6 +15,7 @@ What lives here, and why one copy:
                              The browser sends the chain {node_id, type, widgets, linked, from: {input: {output, ...source}}}.
   - coerce_widgets           browser widget values -> the Python types INPUT_TYPES declares (what a live call needs)
   - same_value / value_memo  the VALUE MEMO (D-210): a node's last result keyed by the values it really got (Load / Crop / Stitch)
+  - web_kill                 the kill "until ComfyUI restarts" (D-617): the pack's web folder taken out of ComfyUI's list IN MEMORY
 """
 import ast
 import json
@@ -24,10 +25,10 @@ import threading
 import time
 from collections import OrderedDict
 
-__all__ = ["AnyType", "live_or_none", "ANY", "parse_bool", "parse_int", "parse_float", "loads_loose", "to_container", "convert_text", "same_origin", "DISPLAY",
+__all__ = ["replace_file", "AnyType", "live_or_none", "ANY", "parse_bool", "parse_int", "parse_float", "loads_loose", "to_container", "convert_text", "same_origin", "DISPLAY",
            "LiveWait", "LiveInputs", "live_eval", "live_touch", "door_values", "live_types", "coerce_widgets", "same_value", "ValueMemo", "value_memo", "memo_stats",
-           "tensor_bytes", "ram_holder", "ours_ram", "forget_ours", "set_memo_budget", "say", "set_talk", "TALK",
-           "gate_hold", "gate_action", "route_action", "has_readers", "stop_key", "in_loop", "keep_fresh", "fresh_values", "after_wait"]
+           "tensor_bytes", "ram_holder", "unload_only", "ours_ram", "forget_ours", "set_memo_budget", "say", "set_talk", "TALK", "trace", "set_trace",
+           "gate_hold", "gate_action", "route_action", "has_readers", "stop_key", "in_loop", "keep_fresh", "fresh_values", "after_wait", "web_kill", "WEB_KILL"]
 
 
 class AnyType(str):
@@ -38,9 +39,25 @@ class AnyType(str):
 
 ANY = AnyType("*")
 
-# ---- the nodes' voice in ComfyUI's console (D-311): quiet unless she lets them talk (Succy Pack -> Console, sent by the page) ----
-# say() is print() for chatter (a node paused, a value read as 0...); real failures keep print(), they always show
-TALK = {"on": False}
+# ---- the nodes' voice in ComfyUI's console (D-311): quiet unless she lets them talk (Settings -> Succy Pack -> Debug -> Console talk, sent by the page) ----
+# say() is print() for chatter (a node paused, a value read as 0...); real failures keep print(), they always show.
+# D-699: trace() is print() for the SUCCY_* lines (one JSON per scene, for a bug report): their own switch, Diagnostic lines
+TALK = {"on": False, "trace": False}
+
+
+
+def replace_file(src, dst, tries=8, wait=0.15):
+    """os.replace that waits out Windows: a file just closed can stay held for a moment by the antivirus or the indexer
+    (WinError 32 / 5), so it tries again, each wait a bit longer (~4 s in all), then raises the last error. Patience, darling."""
+    import os
+    for i in range(tries):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if i == tries - 1:
+                raise
+            time.sleep(wait * (i + 1))
 
 
 def say(*args, **kw):
@@ -52,6 +69,17 @@ def say(*args, **kw):
 def set_talk(on):
     TALK["on"] = bool(on)
     return TALK["on"]
+
+
+def trace(line):
+    """One SUCCY_* line, only when she asked for them. The black box stays shut until someone needs to read it."""
+    if TALK["trace"]:
+        print(line)
+
+
+def set_trace(on):
+    TALK["trace"] = bool(on)
+    return TALK["trace"]
 
 
 # node key -> display name; __init__.py writes it before it loads the nodes (Pause reads it for its v3 schema)
@@ -241,6 +269,69 @@ def display_id(dynprompt, node_id):
     except Exception:
         pass
     return node_id
+
+
+# ---------------------------------------------------------------------------
+# GRAPH BODY (D-461): the piece of a running prompt between an opener and a closer (Loop Start / End, Scene Bridge / Collect),
+# found and cloned for the next lap of an `expand`. One copy, used by Succy_Loop and Succy_Scene_Run.
+# ---------------------------------------------------------------------------
+
+def _node_of(dynprompt, node_id):
+    try:
+        return dynprompt.get_node(node_id) if (dynprompt is not None and node_id is not None) else None
+    except Exception:
+        return None
+
+
+def graph_body(dynprompt, start_id, end_id):
+    """The ids between start_id and end_id, both included: every node upstream of end_id that depends on start_id.
+    None when end_id does not depend on start_id. Each node visited once, no recursion (diamonds stay linear)."""
+    children, seen, stack = {}, set(), [end_id]
+    while stack:                                         # parent -> [children], walking up from the closer
+        cur = stack.pop()
+        if cur in seen:
+            continue
+        seen.add(cur)
+        for v in ((_node_of(dynprompt, cur) or {}).get("inputs") or {}).values():
+            if is_link(v):
+                kids = children.setdefault(v[0], [])
+                if cur not in kids:
+                    kids.append(cur)
+                if v[0] not in seen:
+                    stack.append(v[0])
+    body, stack = set(), [start_id]
+    while stack:                                         # then down from the opener, only along those edges
+        cur = stack.pop()
+        if cur in body:
+            continue
+        body.add(cur)
+        stack.extend(children.get(cur, ()))
+    return body if end_id in body else None
+
+
+def graph_clone(dynprompt, body, end_id, builder, end_as="Recurse"):
+    """Clones `body` into `builder` (a ComfyUI GraphBuilder): same class, same inputs, links inside the body re-pointed to the clones,
+    links outside left on the real nodes (they ran once and stay cached). The closer is cloned as `end_as`. Returns the builder."""
+    cid = lambda n: end_as if n == end_id else n
+    for nid in body:
+        orig = _node_of(dynprompt, nid)
+        if not orig or "class_type" not in orig:
+            continue
+        node = builder.node(orig["class_type"], cid(nid))
+        if hasattr(node, "set_override_display_id"):
+            node.set_override_display_id(nid)
+    for nid in body:
+        orig, node = _node_of(dynprompt, nid), builder.lookup_node(cid(nid))
+        if not orig or node is None:
+            continue
+        for key, value in (orig.get("inputs") or {}).items():
+            if is_link(value) and value[0] in body:
+                parent = builder.lookup_node(cid(value[0]))
+                if parent is not None:
+                    node.set_input(key, parent.out(value[1]))
+            else:
+                node.set_input(key, value)
+    return builder
 
 
 # ---------------------------------------------------------------------------
@@ -742,9 +833,71 @@ def _fit_budget():
             _BUDGET["evicted"] += 1
 
 
+def unload_only(patcher):
+    """ONE model (and its clones) out of the VRAM, the others left where they are (D-496 B: the text encoder after the words of
+    every scene, the video model stays). ComfyUI's unload_model_and_clones where it has it, else its loaded list by hand.
+    -> True when ComfyUI was asked, False when there was nothing to ask (no ComfyUI, no patcher, an error swallowed)."""
+    if patcher is None:
+        return False
+    try:
+        import comfy.model_management as mm
+    except Exception:
+        return False
+    try:
+        fn = getattr(mm, "unload_model_and_clones", None)
+        if fn is not None:
+            fn(patcher)
+            return True
+        base = getattr(patcher, "clone_base_uuid", None)
+        loaded = mm.current_loaded_models
+        for i in range(len(loaded) - 1, -1, -1):
+            m = getattr(loaded[i], "model", None)
+            if m is patcher or (base is not None and getattr(m, "clone_base_uuid", None) == base):
+                loaded[i].model_unload()
+                loaded.pop(i)
+        if hasattr(mm, "soft_empty_cache"):
+            mm.soft_empty_cache()
+        return True
+    except Exception as e:
+        say(f"[Succy] could not let one model go: {type(e).__name__}: {e}")
+        return False
+
+
 def ram_holder(name, forget, tensors):
     """Registers something of ours that keeps pictures: forget() lets them go, tensors() lists them (for the RAM row)."""
     _HOLDERS[name] = (forget, tensors)
+
+
+# D-510: what a tensor IS, said by the node that made it (the Scene Collect: its film = its take keys). A viewer downstream asks
+# media_of(t) and finds its temp file again by that name, even when the same film comes back as NEW tensors (a film glued again from
+# memory). D-511: a name only, never a place on her disk. id + a weak ref (a tensor's == is element-wise: no WeakKeyDictionary).
+_MEDIA = OrderedDict()       # id(obj) -> (weakref, key)
+_MEDIA_MAX = 32
+_MEDIA_LOCK = threading.Lock()
+
+
+def media_tag(obj, key):
+    """`obj` (a tensor, an array) is the content called `key`. Not weak-referenceable = not tagged."""
+    import weakref
+    try:
+        ref = weakref.ref(obj)
+    except TypeError:
+        return False
+    with _MEDIA_LOCK:
+        _MEDIA.pop(id(obj), None)
+        _MEDIA[id(obj)] = (ref, str(key))
+        for k in [k for k, v in _MEDIA.items() if v[0]() is None]:
+            _MEDIA.pop(k, None)
+        while len(_MEDIA) > _MEDIA_MAX:
+            _MEDIA.popitem(last=False)
+    return True
+
+
+def media_of(obj):
+    """The key of a tagged object, else None. Only the very object: a slice or a copy is another content."""
+    with _MEDIA_LOCK:
+        hit = _MEDIA.get(id(obj))
+    return hit[1] if hit and hit[0]() is obj else None
 
 
 def ours_ram():
@@ -1120,3 +1273,36 @@ def wait_here(states, did, timeout, tag):
                 gate.wait_end(did, why)
             except Exception:
                 pass
+
+
+# ---------------------------------------------------------------------------
+# Kill until ComfyUI restarts (D-617, SPEC_MENU_PACK sez. 7): the pack's web folder leaves ComfyUI's EXTENSION_WEB_DIRS, in memory only.
+# ComfyUI's GET /extensions reads that dict at EVERY request (server.py get_extensions), so after F5 the page never asks for our bundle and
+# the nodes fall back to plain widgets. Nothing is written anywhere (D-511): a restart rebuilds the dict and everything is back on its own.
+# web_kill(dirs, web_dir, on) -> {"killed", "names"}; on=None only reads. on=False puts back what this process took out (the console's undo).
+# Pure: the caller hands the dict (the route: nodes.EXTENSION_WEB_DIRS; the bench: its own). She pulls the plug; the house keeps running.
+# ---------------------------------------------------------------------------
+WEB_KILL = {"removed": {}}
+
+
+def _same_dir(a, b):
+    import os
+    try:
+        return os.path.normcase(os.path.realpath(a)) == os.path.normcase(os.path.realpath(b))
+    except Exception:
+        return False
+
+
+def web_kill(dirs, web_dir, on=None):
+    """Take every entry of `dirs` that serves `web_dir` out (on=True), put back what was taken (on=False), or just read (None).
+    A key may be there twice (module name + pyproject name): all of them go. Returns {"killed": bool, "names": [keys taken out]}."""
+    gone = WEB_KILL["removed"]
+    if on is True:
+        for name, d in list(dirs.items()):
+            if _same_dir(d, web_dir):
+                gone[name] = dirs.pop(name)
+    elif on is False:
+        for name, d in list(gone.items()):
+            dirs.setdefault(name, d)
+        gone.clear()
+    return {"killed": bool(gone), "names": sorted(gone)}

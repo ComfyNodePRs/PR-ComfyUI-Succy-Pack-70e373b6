@@ -6,7 +6,7 @@ import os
 import random
 import re
 import threading
-import wave
+import time
 import weakref
 from collections import OrderedDict
 from collections.abc import Mapping
@@ -18,7 +18,9 @@ from PIL import Image
 
 
 from _succy_image import png_meta   # D-325: prompt + workflow in the PNG, like ComfyUI's own Preview Image
-from _succy_common import ANY, parse_bool, parse_float, parse_int, ram_holder, to_container, wired_outputs, say, LiveWait   # the shared drawer (loaded once by __init__.py)
+# D-607 (CODA giro 14): the sound codecs live in the kit now (one copy: the Preview's files AND every node's ⬇ export_audio)
+from _succy_image import _AENC, _RATES, _fit_rate, _resample, _mux_audio, write_wav, write_audio, decode_audio  # noqa: F401
+from _succy_common import ANY, parse_bool, parse_float, parse_int, ram_holder, to_container, wired_outputs, say, trace, LiveWait, media_of   # the shared drawer (loaded once by __init__.py)
 
 _PREVIEW_FILES = OrderedDict()   # node key -> the temp files it currently shows (the next run deletes the ones it no longer needs)
 _PLAYER = OrderedDict()          # node key -> (weak ref to the source video/audio, its player file): same source = no re-save
@@ -91,7 +93,7 @@ def letterbox(items, kind):
         y, x = (H - h) // 2, (W - w) // 2
         c = torch.zeros((t.shape[0], H, W) + tuple(t.shape[3:]), dtype=t.dtype, device=t.device)
         c[:, y:y + h, x:x + w] = t
-        out.append(c)
+        out.append(c.to(items[0].device))
     return torch.cat(out)
 
 
@@ -106,7 +108,7 @@ def stretch(items, kind):
             x = x.unsqueeze(1) if kind == "MASK" else x.movedim(-1, 1)
             x = torch.nn.functional.interpolate(x.float(), size=(H, W), mode="bilinear", align_corners=False).to(t.dtype)
             x = x.squeeze(1) if kind == "MASK" else x.movedim(1, -1)
-        out.append(x)
+        out.append(x.to(items[0].device))
     return torch.cat(out)
 
 
@@ -197,6 +199,10 @@ def slice_audio(audio, start, end):
     wf = audio["waveform"]
     a0 = max(0, int(round(start * sr)))
     a1 = max(a0 + 1, int(round(end * sr)))
+    if a0 >= int(wf.shape[-1]):
+        # the window starts after the sound ended (a 3 s sound on a 10 s clip, trimmed to its tail): silence as long as the window,
+        # never an AUDIO with no samples at all (the encoders and the next node choke on that) (D-411)
+        return {"waveform": torch.zeros(tuple(wf.shape[:-1]) + (a1 - a0,), dtype=wf.dtype, device=wf.device), "sample_rate": sr}
     return {"waveform": wf[..., a0:a1], "sample_rate": sr}
 
 
@@ -393,17 +399,6 @@ def _save_video(video, path):
         return video.save_to(path)
 
 
-def write_wav(path, audio):
-    """AUDIO (first item of the batch, up to 2 channels) -> 16-bit PCM WAV: no codec needed, every browser plays it."""
-    wf = audio["waveform"][0][:2].detach().float().cpu().clamp(-1.0, 1.0)
-    data = (wf * 32767.0).round().to(torch.int16).t().contiguous().numpy().tobytes()
-    with wave.open(path, "wb") as w:
-        w.setnchannels(int(wf.shape[0]))
-        w.setsampwidth(2)
-        w.setframerate(int(audio["sample_rate"]))
-        w.writeframes(data)
-
-
 def _player_file(node_key, source, tag, ext, writer, sig=None):
     """The file the player shows for `source`: re-used while the very same object comes back with the same `sig` (a trim change
     re-runs the node with the same upstream output), written again otherwise (new frames, another fps, another sound)."""
@@ -441,19 +436,6 @@ VIDEO_CONTAINERS = ["auto", "mp4", "webm", "mkv", "mov", "avi", "gif"]
 _VENC = {"mp4": ("mp4", "libx264", "yuv420p", "aac"), "mkv": ("matroska", "libx264", "yuv420p", "aac"),
          "webm": ("webm", "libvpx-vp9", "yuv420p", "libopus"), "mov": ("mov", "libx264", "yuv420p", "aac"),
          "avi": ("avi", "mpeg4", "yuv420p", "pcm_s16le"), "gif": ("gif", "gif", "rgb8", None)}
-# audio file -> (av format, codec, sample rates the codec takes or None)
-_AENC = {"mp3": ("mp3", "libmp3lame"), "flac": ("flac", "flac"), "ogg": ("ogg", "libopus"), "m4a": ("ipod", "aac")}
-# sample rates each codec takes (first = the one we resample to); missing = any
-_RATES = {"libopus": (48000, 24000, 16000, 12000, 8000),
-          "aac": (48000, 44100, 96000, 88200, 64000, 32000, 24000, 22050, 16000, 12000, 11025, 8000),
-          "libmp3lame": (48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000)}
-
-
-def _fit_rate(audio, codec):
-    rates = _RATES.get(codec)
-    return audio if not rates or int(audio["sample_rate"]) in rates else _resample(audio, rates[0])
-
-
 def fmt_ext(value, default):
     """'video.mp4' -> 'mp4'; anything else (old 'VIDEO', 'auto') -> default."""
     v = str(value or "")
@@ -518,23 +500,6 @@ def encode_video(images, audio, fps, path, ext):
             _mux_audio(out, aus, audio)
 
 
-def _resample(audio, sr):
-    wf = audio["waveform"]
-    n = max(1, int(round(wf.shape[-1] * sr / int(audio["sample_rate"]))))
-    return {"waveform": torch.nn.functional.interpolate(wf.float(), size=n, mode="linear", align_corners=False), "sample_rate": sr}
-
-
-def _mux_audio(out, stream, audio):
-    import av
-    wf = audio["waveform"][0][:2].detach().float().cpu().clamp(-1, 1).contiguous()
-    frame = av.AudioFrame.from_ndarray(wf.numpy(), format="fltp", layout="stereo" if wf.shape[0] == 2 else "mono")
-    frame.sample_rate = int(audio["sample_rate"])
-    for pkt in stream.encode(frame):
-        out.mux(pkt)
-    for pkt in stream.encode():
-        out.mux(pkt)
-
-
 def _save_as(video, path, ext, comps, fps, keep_audio=True):
     """VIDEO -> file in container `ext`: ComfyUI's own save_to for mp4 / mkv / webm (stream copy when it can), our PyAV
     encoder for the rest or when the sound must go (split)."""
@@ -555,26 +520,6 @@ _REMUX = {"h264": "mp4", "hevc": "mp4", "av1": "mp4", "mpeg4": "mp4", "vp8": "we
 def _template_stream(out, stream):
     fn = getattr(out, "add_stream_from_template", None)          # PyAV 14+; older ones take template=
     return fn(stream) if callable(fn) else out.add_stream(template=stream)
-
-
-def decode_audio(src):
-    """A file's whole sound track -> AUDIO (float, [1, C, S]); None without one. Only the sound is decoded."""
-    import av
-    import numpy as np
-    with av.open(src, mode="r") as c:
-        if not c.streams.audio:
-            return None
-        st = c.streams.audio[0]
-        parts, sr = [], int(st.codec_context.sample_rate or 0)
-        for fr in c.decode(st):
-            arr = fr.to_ndarray()
-            if not fr.format.is_planar:                              # interleaved: [1, S*C] -> [C, S]
-                arr = arr.reshape(-1, len(fr.layout.channels)).T
-            parts.append(arr.astype(np.float32) / (32768.0 if arr.dtype == np.int16 else 2147483648.0 if arr.dtype == np.int32 else 1.0))
-            sr = sr or int(fr.sample_rate)
-    if not parts or not sr:
-        return None
-    return {"waveform": torch.from_numpy(np.concatenate(parts, axis=1)).unsqueeze(0), "sample_rate": sr}
 
 
 def video_codec_of(src):
@@ -640,20 +585,6 @@ def remux_at_fps(src, dst, fps_from, fps_to, sound=None, until=None):
             if snd is not None:
                 _mux_audio(out, aout, snd)
     return True
-
-
-def write_audio(path, audio, ext):
-    """AUDIO -> file: WAV by hand (no codec), the rest with PyAV."""
-    if ext == "wav":
-        return write_wav(path, audio)
-    import av
-    fmt, codec = _AENC[ext]
-    audio = _fit_rate(audio, codec)
-    ch = min(2, int(audio["waveform"].shape[1]))
-    with av.open(path, mode="w", format=fmt) as out:
-        st = out.add_stream(codec, rate=int(audio["sample_rate"]), layout="stereo" if ch == 2 else "mono")
-        _mux_audio(out, st, audio)
-
 
 
 # ------------------------------------------------------------------ #
@@ -796,6 +727,7 @@ CLIP_MODES = ["auto", "clip", "images"]
 DEFAULT_FPS = 24.0
 _THUMB_SIDE = 256            # longest side of a gallery thumbnail (the big view asks for 1600, the download for the full frame)
 _BIG_SIDE = 1600
+_THUMBS_MAX = 600            # thumbnails one video gallery keeps (~110 KB each at 256 px: ~65 MB). Past it the oldest go (D-411)
 _KEEP_MAX = 32               # nodes whose last gallery / clip the routes remember (weak refs: ComfyUI's cache owns the tensors)
 _META = OrderedDict()        # node key -> (prompt, extra_pnginfo) of its last Run: what its downloads carry (D-325)
 _GALLERY = OrderedDict()     # node key -> (holder of the batch shown, token of that Run). D-318e: a STRONG hold, one per node: a weak ref
@@ -951,14 +883,22 @@ class _VideoFrames:
                 k = self._index(fr, st, t0)
                 box[2] = k + 1
                 if 0 <= k < i and k not in self.thumbs:          # passed on the way: its thumbnail is kept
-                    im = fr.to_image(); im.thumbnail((_THUMB_SIDE, _THUMB_SIDE)); self.thumbs[k] = im
+                    im = fr.to_image(); im.thumbnail((_THUMB_SIDE, _THUMB_SIDE)); self._thumb(k, im)
                 if k >= i:
                     im = fr.to_image()
-                    th = im.copy(); th.thumbnail((_THUMB_SIDE, _THUMB_SIDE)); self.thumbs[k] = th
+                    th = im.copy(); th.thumbnail((_THUMB_SIDE, _THUMB_SIDE)); self._thumb(k, th)
                     return im
             c.close()
             self.box = None
             return None
+
+    def _thumb(self, k, im):
+        """Keeps a thumbnail; past _THUMBS_MAX the oldest ones go (a long clip scrolled to its end no longer grows without a
+        limit: an hour of video was gigabytes of little pictures). A dropped one is decoded again when she scrolls back."""
+        self.thumbs.pop(k, None)
+        self.thumbs[k] = im
+        while len(self.thumbs) > _THUMBS_MAX:
+            self.thumbs.pop(next(iter(self.thumbs)))
 
     def close(self):
         if self.box is not None:
@@ -1243,7 +1183,8 @@ class Succy_Preview_Anything_Convert:
                     frames_src = source if source.dim() == 4 else source.unsqueeze(-1).expand(*source.shape, 3)
                     vhs = vhs_clip(prompt, unique_id)            # frames straight out of a VHS loader: its fps and its sound
                     fps, where = fps_of(vhs[0] if vhs else 0.0, "VHS" if vhs else "")
-                    show_clip = mode == "clip" or (mode == "auto" and (output_type == "VIDEO" or bool(vhs) or looks_like_video(frames_src)))
+                    show_clip = mode == "clip" or (mode == "auto" and (output_type == "VIDEO" or bool(vhs) or
+                                                               (not getattr(source, "succy_stills", False) and looks_like_video(frames_src))))
                     if show_clip or n_in < 2:
                         return self._frames(frames_src, fps, where, vhs, audio_in, preview, output_type, invert_mask,
                                             trim_start, trim_end, current_time, unique_id, prompt, gain=audio_gain)
@@ -1292,8 +1233,9 @@ class Succy_Preview_Anything_Convert:
                     batch = 1
                     height = width = channels = 0
 
-                val_min = float(torch.min(source))
-                val_max = float(torch.max(source))
+                empty = source.numel() == 0              # a batch of 0 pictures: min / max of nothing raise, and the queue dies (D-411)
+                val_min = 0.0 if empty else float(torch.min(source))
+                val_max = 0.0 if empty else float(torch.max(source))
                 megapixels = (width * height) / 1_000_000.0
 
                 info_string = (
@@ -1495,7 +1437,7 @@ class Succy_Preview_Anything_Convert:
             dur_out = round(float(out_audio["waveform"].shape[-1]) / sr, 3) if sr else 0.0
             info = (f"Type: AUDIO\nSample rate: {sr} Hz\nChannels: {channels}\nDuration: {duration:.3f} s\n"
                     f"Selection: {s:.3f} -> {e:.3f} s\nOut: {dur_out:.3f} s as .{ext}")
-            media.update(duration=duration, fps=0, gain=g, sample_rate=sr, channels=channels, start=s, end=e, trimmed=trimmed, current=round(min(max(float(current_time or 0.0), s), max(s, e - 0.001)), 3),
+            media.update(duration=duration, fps=0, gain=g, key=node_key, sample_rate=sr, channels=channels, start=s, end=e, trimmed=trimmed, current=round(min(max(float(current_time or 0.0), s), max(s, e - 0.001)), 3),
                          peaks=audio_peaks(source["waveform"]), format="audio.wav")
             line = f"{duration:.3f} s · {sr} Hz · {channels} ch"
             if preview:
@@ -1566,7 +1508,9 @@ class Succy_Preview_Anything_Convert:
 
             audio = window_sound() if split or need(2) else None          # D-239: the window's sound, always on `audio`
             made = None
-            if want == "VIDEO" and ext != src_fmt or (split and ext != "gif") or (trimmed and ext not in ("mp4", "mkv", "webm")):
+            # a file is made for `output` only when `output` IS a video (D-411: a trimmed avi / mov / gif going out as IMAGE was
+            # encoded here for nobody; with the preview on, the download below still gets its own file)
+            if want == "VIDEO" and (ext != src_fmt or (split and ext != "gif") or (trimmed and ext not in ("mp4", "mkv", "webm"))):
                 # a real file in the chosen container (silent with split): what comes out IS what the download saves
                 made = _temp_name(node_key, "out", ext)
                 _save_as(out_video, os.path.join(temp, made), ext, comps, fps, keep_audio=not split)
@@ -1666,8 +1610,14 @@ class Succy_Preview_Anything_Convert:
                                      "vhs": vhs, "audio_in": audio_in, "gain": gain})
         if preview:
             try:
-                play = _player_file(node_key, source, "vid", "mp4", lambda p: encode_video(source, full_audio, fps, p, "mp4"),
-                                    sig=_frames_sig(fps, snd, gain))
+                t_enc, enc = time.time(), []
+                write = lambda p: enc.append(encode_video(source, full_audio, fps, p, "mp4"))
+                # D-510: a film somebody named (the Collect: its takes) is found again by that name, new tensors or not
+                film = _film_player(node_key, source, audio_in, vhs, snd, fps, gain, write)
+                play = film[0] if film else _player_file(node_key, source, "vid", "mp4", write, sig=_frames_sig(fps, snd, gain))
+                # D-487: one line per clip Run, beside the Collect's film_s: was the player file written again, and for how long
+                trace("SUCCY_PREVIEW " + json.dumps({"frames": n, "size": f"{W}x{H}", "audio": has_audio, "encoded": bool(enc),
+                                                     "encode_s": round(time.time() - t_enc, 2), "film": film[1] if film else ""}))
                 files.append(play)
                 dl = made or play
                 if trimmed and not made:                     # the download = exactly the kept window, with its sound
@@ -1695,6 +1645,34 @@ def _frames_sound(vhs, audio_in, duration, wanted=True):
         except Exception as ex:
             say(f"[PreviewAny] VHS audio could not be read: {ex}")
     return None, None
+
+
+def _film_player(node_key, source, audio_in, vhs, snd, fps, gain, write):
+    """D-510: a batch the node that made it tagged (media_of: the Scene Collect's take keys) gets a player file in TEMP NAMED after it
+    + this fps / sound / volume: the same film glued again into new tensors finds it there, nothing encoded. D-511 (her rule): a
+    Preview writes nowhere but ComfyUI's temp (emptied at every start): after a restart the film is encoded once again.
+    -> (file name, "temp" | "written") or None when the batch, or its plugged sound, has no name (the old way)."""
+    key = media_of(source)
+    if not key:
+        return None
+    if audio_in is not None:
+        sound = media_of(audio_in["waveform"])
+        if not sound:
+            return None                                  # a sound nobody named: its id() is all we know, no file by name
+    else:
+        sound = snd[:2] if vhs and snd else None         # the VHS file (path, start) or no sound at all
+    import hashlib
+    h = hashlib.sha1(json.dumps([key, round(float(fps), 4), sound, round(gain_value(gain), 3)], default=str).encode()).hexdigest()[:20]
+    name = f"succy_preview_{node_key}_film_{h}.mp4"
+    try:                                                 # the box's player while this film lives: kept on a Run with the box Off
+        _PLAYER[node_key] = (weakref.ref(source), name, ("film", h))
+    except TypeError:
+        pass
+    path = os.path.join(folder_paths.get_temp_directory(), name)
+    if os.path.isfile(path):
+        return name, "temp"
+    write(path)
+    return name, "written"
 
 
 def _frames_sig(fps, snd, gain):
@@ -1766,9 +1744,20 @@ def _retimed_file(node_key, video, sig):
 def _remember_run(source, audio, kw):
     """What a Run got, for the live As clip switch (D-205d): batches and clips only (a text has nothing to switch)."""
     big = isinstance(source, torch.Tensor) and source.dim() in (3, 4) and int(source.shape[0]) >= 2
-    if not (big or media_kind(source) == "video" or vhs_combine_file(source)):
-        return
-    _remember(_LAST, _node_key(kw.get("unique_id")), {"src": _ref(source), "audio": _ref(audio) if audio is not None else None, "kw": kw})
+    if not (big or media_kind(source) in ("video", "audio") or vhs_combine_file(source)):
+        return       # D-510: a sound too (her Preview Off, then On: the waveform showed, the player had no file)
+    _remember(_LAST, _node_key(kw.get("unique_id")), {"src": _ref_sound(source), "audio": _ref_sound(audio) if audio is not None else None, "kw": kw})
+
+
+def _ref_sound(value):
+    """_ref, but an AUDIO dict (no weak ref of its own) is held by its waveform: kept only while ComfyUI keeps the sound."""
+    if isinstance(value, dict) and "waveform" in value:
+        try:
+            wf, rest = weakref.ref(value["waveform"]), {k: v for k, v in value.items() if k != "waveform"}
+            return lambda: (lambda w: None if w is None else {**rest, "waveform": w})(wf())
+        except TypeError:
+            pass
+    return _ref(value)
 
 
 # what the browser may change for a live switch: the field and its type
@@ -1890,6 +1879,27 @@ def _register_routes():
         if q.get("download"):
             head["Content-Disposition"] = f'attachment; filename="succy_frame_{int(q.get("i", 0)):04d}.png"'
         return web.Response(body=body, content_type="image/png", headers=head)
+
+    @srv.routes.post("/succy/preview/frame")
+    async def _frame_dressed(request):
+        # D-609 (CODA giro 15): the gallery's ⬇ with the ⚙ (format, quality, workflow): the frame on show, FULL size, made here in RAM
+        if not same_origin(request):
+            return refused()
+        q = request.query
+        try:
+            opts = await request.json()
+        except Exception:
+            opts = {}
+        opts = opts if isinstance(opts, dict) else {}
+        try:
+            png = await asyncio.to_thread(gallery_frame, q.get("key", ""), q.get("token", ""), int(q.get("i", -1)), 0)
+            if png is None:
+                return web.json_response({"error": "expired: Run again"}, status=410)
+            from _succy_image import export_image, graph_texts
+            body, name, ctype = await asyncio.to_thread(export_image, png, opts, f"succy_frame_{int(q.get('i', 0)):04d}", graph_texts(opts.get("graph")), None, opts.get("bg"))
+        except Exception as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        return web.Response(body=body, content_type=ctype, headers={"Content-Disposition": f'attachment; filename="{name}"', "X-Succy-Dressed": "1"})
 
     @srv.routes.post("/succy/preview/fps")
     async def _fps(request):

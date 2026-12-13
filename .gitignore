@@ -5,3 +5,18 @@ Succy_Label/_font_cache/
 # her V6 archives + notecards: copied by hand, read only, never in git (D-365)
 Succy_Prompt_Builder/data_engine/
 Succy_Prompt_Builder/data/
+
+# test leftovers: a stubbed folder_paths writes its caches under MagicMock/ (D-436b)
+MagicMock/
+
+# stray screenshot folders named after a mock port (audit A21, D-688)
+/8188/
+/8189/
+
+# local work, archives and reviews in dev/: stay on her disk, never in git (audit #24)
+dev/Astra*.zip
+dev/ASTRA*/
+dev/Gemini/
+dev/Handover/patch_*.diff
+dev/Handover/SCENA5_*.txt
+dev/preview/

@@ -22,7 +22,7 @@ except Exception:
     _HAS_PROMPT_SERVER = False
 
 
-from _succy_common import ANY, display_id as _display_id   # the shared drawer (loaded once by __init__.py)
+from _succy_common import ANY, display_id as _display_id, graph_body, graph_clone   # the shared drawer (loaded once by __init__.py)
 
 _FLOW_TAG = "SuccyFlow"
 _STATE_TAG = "_succy"
@@ -274,6 +274,7 @@ class Succy_LoopStart:
 
         state["index"] = idx
         state["total"] = total
+        state["node_id"] = unique_id                           # D-407: who REALLY made this flow (the clone of this pass), see _resolve_start_id
         if state.get("start_id") is None:
             state["start_id"] = _display_id(dynprompt, unique_id)
         state["num_iterations"] = int(num_iterations)
@@ -323,42 +324,15 @@ class _LoopGraphMixin:
         except Exception:
             return None
 
-    @staticmethod
-    def _explore_dependencies(node_id, dynprompt, upstream, visiting=None):
-        """Maps parent -> [children] walking up from node_id. Each node is visited ONCE
-        (it used to be exponential on diamond graphs) and without recursion (no RecursionError)."""
-        seen = set()
-        stack = [node_id]
-        while stack:
-            current = stack.pop()
-            if current in seen:
-                continue
-            seen.add(current)
-            node_info = _LoopGraphMixin._get_node(dynprompt, current)
-            if not node_info:
-                continue
-            for value in node_info.get("inputs", {}).values():
-                if not is_link(value):
-                    continue
-                parent_id = value[0]
-                children = upstream.setdefault(parent_id, [])
-                if current not in children:
-                    children.append(current)
-                if parent_id not in seen:
-                    stack.append(parent_id)
-
-    @staticmethod
-    def _collect_contained(node_id, upstream, contained):
-        stack = [node_id]
-        while stack:
-            current = stack.pop()
-            if current in contained:
-                continue
-            contained.add(current)
-            stack.extend(upstream.get(current, ()))
-
     @classmethod
     def _resolve_start_id(cls, flow, dynprompt, unique_id):
+        # D-407: the Start signs its flow with its own id. The node at the other end of the `flow` wire is the Start only when nothing
+        # sits in between: with a pass-through on that wire (a reroute node, a switch) the state went to the wrong node, the Start began
+        # again from 0 and the loop never ended. She asks the one who wrote the letter, not the postman.
+        if _is_flow(flow):
+            signed = flow[1].get("node_id")
+            if signed is not None and cls._get_node(dynprompt, signed):
+                return signed
         node_info = cls._get_node(dynprompt, unique_id)
         if node_info:
             flow_input = node_info.get("inputs", {}).get("flow")
@@ -377,49 +351,15 @@ class _LoopGraphMixin:
             print("[Succy Loop] cannot resolve LoopStart id; refusing to expand")
             return None
 
-        upstream = {}
-        cls._explore_dependencies(unique_id, dynprompt, upstream)
-
-        contained = set()
-        cls._collect_contained(start_id, upstream, contained)
-        contained.add(unique_id)
-        contained.add(start_id)
-
-        if unique_id not in contained:
+        contained = graph_body(dynprompt, start_id, unique_id)   # D-461: the kit's one copy (was _explore + _collect here)
+        if contained is None:
             print(
                 f"[Succy Loop] LoopEnd {unique_id} is not downstream of "
                 f"LoopStart {start_id}; refusing to expand"
             )
             return None
 
-        graph = GraphBuilder()
-
-        for node_id in contained:
-            original = cls._get_node(dynprompt, node_id)
-            if not original or "class_type" not in original:
-                continue
-            clone_id = "Recurse" if node_id == unique_id else node_id
-            node = graph.node(original["class_type"], clone_id)
-            if hasattr(node, "set_override_display_id"):
-                node.set_override_display_id(node_id)
-
-        for node_id in contained:
-            original = cls._get_node(dynprompt, node_id)
-            if not original:
-                continue
-            clone_id = "Recurse" if node_id == unique_id else node_id
-            node = graph.lookup_node(clone_id)
-            if node is None:
-                continue
-            for key, value in original.get("inputs", {}).items():
-                if is_link(value) and value[0] in contained:
-                    parent_id = "Recurse" if value[0] == unique_id else value[0]
-                    parent = graph.lookup_node(parent_id)
-                    if parent is None:
-                        continue
-                    node.set_input(key, parent.out(value[1]))
-                else:
-                    node.set_input(key, value)
+        graph = graph_clone(dynprompt, contained, unique_id, GraphBuilder())
 
         next_start = graph.lookup_node(start_id)
         if next_start is None:
@@ -531,6 +471,7 @@ class Succy_WhileStart:
             if state.get("start_id") is None:
                 state["start_id"] = _display_id(dynprompt, unique_id)
 
+        state["node_id"] = unique_id                           # D-407: who REALLY made this flow, see _resolve_start_id
         values = (initial_value0, initial_value1, initial_value2, initial_value3, initial_value4)
         active = [i for i, v in enumerate(values) if v is not None]
         _emit_while_status(state.get("start_id"), state.get("iteration", 0), "start", active)

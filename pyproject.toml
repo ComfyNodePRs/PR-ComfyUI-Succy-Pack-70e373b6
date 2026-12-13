@@ -1,9 +1,9 @@
 [project]
 name = "comfyui-succy-pack"
-version = "0.1.0"
-description = "Succy Pack for ComfyUI: live (no Queue) picture nodes (Load Image & Resize, Crop and Stitch, Primitive, Any switch, Preview Anything), Multi Math, Multi Parse, Pick Combo, Pause, Loops, Clean VRAM, Label and sexier reroutes. Built on a kit that survives frontend updates: instant Ctrl+Z without reloads, per-node undo, smart cache, RAM ceiling, resource monitor."
+version = "0.2.0"
+description = "Succy Pack for ComfyUI: a film machine for MiniMax H3 video and MiniMax H3 Image stills (Director with sequential scene-by-scene writing and Succy Protocol, LLM writer, Succy Subject with 6 types (Character, Creature, Cloth, Item, Background, Style), Cast Stack, Scenes, Scene Inspector, Scene Bridge / Collect with Memory RAM / Disk / Off, Audio Track, Chain Upscale, H3 Hybrid, Model Patch), live (no Queue) picture nodes (Load Image & Resize, Crop and Stitch, Primitive, Any switch, Preview Anything), Multi Math, Multi Parse, Pick Combo, Pause, Loops, Clean VRAM, Label and sexier reroutes. Built on a kit that survives frontend updates: instant Ctrl+Z without reloads, per-node undo, smart cache, RAM ceiling, resource monitor."
 readme = "README.md"
-license = { text = "MIT with attribution (see LICENSE): credit Succubus Vyper" }
+license = { file = "LICENSE" }
 requires-python = ">=3.10"
 dependencies = []
 

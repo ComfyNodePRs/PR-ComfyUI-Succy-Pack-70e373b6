@@ -37,7 +37,8 @@ cd ComfyUI/custom_nodes
 git clone https://github.com/succubus-vyper/ComfyUI-Succy-Pack.git
 ```
 Restart ComfyUI. Every node lives under the **Succy Pack** category.
-No extra Python packages needed (`regex` is optional and recommended: see below). Last tested with ComfyUI `17ff1dcce` and frontend **1.57.6**, with the new Vue nodes on.
+No extra Python packages needed (`regex` is optional and recommended: see below).
+**Tested environment** (the setup I run it on, not a minimum I worked out): ComfyUI core **0.48.0**, frontend **1.61.17**, with the new Vue nodes on.
 
 ---
 
@@ -178,8 +179,70 @@ Not a node: the head of the ComfyUI window gets a little dashboard, right next t
 - **Resource tiles**: **CPU, RAM, VRAM, GPU, HDD**, usage and temperature in the same tile, fixed widths so nothing dances around. ComfyUI-grey by default; yellow from 75 %, red from 90 % (temperatures 70° / 83°). Hover a tile for the details: CPU per core, VRAM with the list of loaded models (what sits in VRAM and what spilled into RAM), GPU watts, the disks of `output` and `models`. VRAM and RAM split in three: ComfyUI's models · its working memory · everyone else's programs.
 - **Two progress bars** in the top row: the whole **workflow** (done / total, %, time, time left) and the **node at work** (name, steps, it/s, time, time left). **Click a bar and the canvas flies to that node**, even into a subgraph. Nodes with no steps (loaders, VAE...) get a slow, calm glow instead of a nervous stripe. They hide a few seconds after the end.
 - **⏸ / ▶** at the head of the bars: the Global pause (see below). The bars turn **violet** while paused.
-- **Settings → Succy Pack → Monitor**: switch the whole thing, each tile, the bars, their position and the refresh rate on or off. A pink **⚙** sits next to the Run button: the little door of the pack's own menu.
+- **Settings → Succy Pack → Top bar**: switch the whole thing, each tile, the bars, their position and the refresh rate on or off. A pink **⚙** sits next to the Run button: the little door of the pack's own menu.
 - It needs `psutil` for the numbers; a missing source just hides its tile (no GPU load or temperature without `pynvml`, and the tile says so). Nothing breaks if ComfyUI moves its toolbar around: the monitor simply floats.
+
+### 🎬 The film machine (MiniMax H3 and MiniMax H3 Image)
+Long MiniMax H3 films, scene by scene, written by your local LLM and made by **your own sampler**. The Director doesn't load models, it directs them: ComfyUI's own loaders and KSampler do the work. The Director's ⚙ picks the **model family**: **MiniMax H3** (video with sound) or **MiniMax H3 Image** (one still per scene).
+
+**Minimal wiring, video (MiniMax H3)**
+1. **Who**: one `Succy - 🎭Subject` per person, creature, outfit, prop, place or look, chained `cast` → `cast` (or side by side into a `Succy - 🎭Cast Stack`). The last `cast` goes into the Director's `cast`.
+2. **What**: one `Succy - 🎞️Scene` per scene, chained `scenes` → `scenes` (the order of the film; a `Succy - 🎞️Scene Stack` reorders or mutes them). The last one goes into the Director's `scenes`.
+3. **The writer**: a `Succy - 💋LLM` into the Director's `engine` (optional: `engine (sees)` and `engine (hears)` for the ✨ of pictures and sound).
+4. **Make it**: Director `run` → (optional `Succy - 🔎Scene Inspector`) → `Succy - 🌉Scene Bridge` `run`. Wire ComfyUI's loaders into the Bridge (`model`, the minimax `clip`, the video `vae`, the `audio_vae`), its `model` / `positive` / `negative` / `latent` / `seed` into your KSampler, the KSampler's latent and the Bridge's `run` into a `Succy - 🎞️Scene Collect`. Out come `images`, `audio`, `fps`: your Video Combine / Save Video takes it from there.
+5. **Optional**: a `Succy - 🎵Audio Track` into the Director's `track` (the film's soundtrack), a second pass with `Succy - Chain Upscale` (below).
+
+**Minimal wiring, stills (MiniMax H3 Image)**: the same graph, family switched on the Director's ⚙, an image checkpoint and a VAE that makes single stills (the Bridge warns when a video VAE is wired; no `audio_vae`). Each Scene makes one picture.
+
+### 🎭 Subject & Cast Stack
+- **`Succy - 🎭Subject`**: a name (`@Anna`), its pictures, voices and clips, and a description (yours, or ✨ written by the Director's engines). Six **Subject types**, each with its coloured dot: 🔵 **Character** and 🟢 **Creature** act; 🩷 **Cloth** is worn, 🟡 **Item** is held, 🟠 **Background** is stood in; 🟣 **Style** is how the picture is rendered (medium, light, grade, texture), not a thing in it.
+- **`Succy - 🎭Cast Stack`**: Subjects wired side by side, reordered with `↑` / `↓` and switched `ON` / `OFF` without touching a cable.
+- **Subgraph packing**: select 2+ Subjects or Scenes (plus their loaders) and right-click to pack them into a tidy native Subgraph with a control face on the outside (`+ Char` / `+ Scene`, a click jumps inside).
+- **Collapse / Expand** on the Subject (the name + a line: pictures, voices, who wrote the look): compact face, wires stay plugged.
+
+### 🎞️ Scene
+- **The story**: `@Anna` brings a Subject in (all her pictures). **`#Anna [ ... ]`** is what she makes *heard*: `"quotes"` = a line in her voice, other words = a sound of hers (laughs, growls), an `@audio_N` = that sound file comes from her. A quote spoken by someone who is not a Subject (*"…and a robot voice answers: "Hello""*) stays a **voice outside the Cast**: nobody's sample is borrowed for it. **Prompt source**: LLM (the writer turns your words into the prompt) or Text (your finished prompt, `@Name` becomes the tag).
+- **The CAST**: pick who is in the scene, then click their pictures / voices off for that scene only (her back view: one photo instead of all). What is off goes neither to H3 nor to the writer; a pill says what the scene sends (`▣ 3 · ♪ 1 · ▶ 0`), red past H3's places. An empty CAST is the scene before's.
+- **`[Copy previous scene]`**: the scene before's CAST, story, prompt source, seconds, Attach and mode in one Ctrl+Z step (not its files, not its seed; in Image only CAST, story and prompt source).
+- **How a scene joins the one before**: Latent relay (the last frames, still latent: picture and sound together), Last frame (+ sound), Carry clip, or a clean New shot. You give the seconds you want to *see*; the transition frames are rendered and cut for you. Each Scene has its own **Seed** on its top row (-1 = the Bridge's base seed + the scene number).
+- **Collapse / Expand** on its top row: the CAST and the story stay, wires stay plugged.
+
+### 🎬 Director
+- **Sequential writing** (MiniMax H3): with `calls` = one per scene (the default) the writer gets the film one scene at a time, in order, each with what the scenes before it left (who is where, what they wear, the last framing); *whole film* sends it in blocks, for big models. The code writes what matters (which attachment is which `<Picture i>` / `<Video k>` / `<Audio j>`, the timing on the clip H3 really makes, who speaks), the LLM only writes what happens. Every answer is checked; a wrong one goes back with its errors (`retries`, 1 by default), still wrong = the scene stays red.
+- **Succy Protocol** (Director ⚙, Off by default): a Sequence Diary in plain Python (who left the frame and by which edge, the locked visual style, reset on New shot) plus silent reactions for active CAST members nobody mentioned. Off = the original behaviour and cache. Video only: not active with the H3 structured writer, and MiniMax H3 Image writes every still on its own.
+- **The engines live on the Director**: `engine` (the writer), `engine (sees)` and `engine (hears)`. Every ✨ of the film is asked there, grouped by model (first the one that hears, then the one that sees, each loaded once and sent home), then the writer. Subjects carry only `cast`, Scenes only `scenes`; their faces show the last ✨ or "✨ needs a Director Run".
+
+### 💋 LLM
+Your local LLM writes the prompts. Default server: an OpenAI-compatible one on `http://127.0.0.1:8080/v1` (llama-swap, llama.cpp, LM Studio, Ollama `/v1`...); the models come from its list. Its `engine` output goes to the Director.
+- **Same question = no call** (a cache on disk).
+- **Does it really hear?** 👂 Test plays it a tone and a silence: voices and sounds go only to a model that got both right. After the last scene the model is unloaded (llama-swap `/unload`) so H3 has the VRAM.
+- **Collapse / Expand** next to Local / API folds the face down to the model and the Run's status line; wires stay plugged.
+
+### 🔎 Scene Inspector
+The last word on the Director's scenes: put it on the `run` wire between the Director and the Scene Bridge (one in, one out).
+- One scene at a time (◀ N ▶): switch a medium off for that scene, write its prompt by hand (**Manual**), or tell the Director's own writer what is wrong (**LLM**: "Anna walks to the left", "I spoke too fast") with its own seed. Same request + same seed = no new call.
+- Only the scenes you change are made again (and the ones joined after them); **↺ Restore original** gives the Director's text back, and so does unplugging the node.
+- The **Seed** is the scene's Scene seed, both ways. Big changes (movement, lines) belong to the first pass.
+
+### 🌉 Scene Bridge + 🎞️ Scene Collect
+Your own sampler makes the film, one scene at a time: Bridge before it (conditioning with the join to the scene before, the empty latent, the scene's seed), Collect after it (keeps each take, glues the film with its sound).
+- **Memory** (on the Bridge, every pass its own): **RAM** (default) = a scene already made never wakes your sampler; change scene 3 and only 3 (and the scenes joined after it) go round again; closing ComfyUI = back to zero. **Disk** = as RAM, plus each scene and its decoded film in a folder you choose (⚙), still there after a restart (no folder chosen = works as RAM). **Off** = every Run makes every scene again.
+- **Next Run, before you press it**: the Bridge says what the next Run will make again — `redoes 2-3 · 1 from memory` — as you change the graph (hover it: the why of each scene). Where the writer may rewrite a prompt it says `maybe`, never a promise.
+- **Size**: Width × Height make the shape, MP takes it to that many megapixels, Scale has the last word; every one has its ring (take it from a wire).
+- **The faces say it**: `PASS 1 · 2/3`, encoded or in memory, the seed; on the Collect what it redid, `RAM · 4 scenes · 120 MB`, `768×512 · 121 frames · 24 fps`.
+- **Less waiting**: the Bridge encodes the words of every scene to make before the first sampler (the text encoder loaded once, then sent home), and the Collect decodes only the takes that are new.
+- **A second pass that joins like the first**: wire a Collect's `run` into another Bridge, your upscale and sampler after it. A Latent relay scene starts held on the scene before *as made in this pass*, so the joins stay clean, picture and sound. **🔁 Re-sample audio | 🔒 Retain audio**: Retain keeps the pass before's sound exactly (pair it with a low denoise). Your sampler's model must come from that Bridge (a LoRA between is fine): the Collect says it if not.
+
+### 🎵 Audio Track · Sound · Chain Upscale · H3 Hybrid · Model Patch
+- **`Succy - 🎵Audio Track`**: one master soundtrack for the whole film, cut into pieces on a waveform, one per scene (a new track is born with a **5 s** first cut). Each piece is **Guide** (H3 makes the scene *on* your audio: lip-sync, rhythm) or **Under** (H3 generates freely, the Collect lays the piece under that sound), with an optional lyric. One wire into the Director's `track`.
+- **`Succy - Sound`**: one AUDIO clip made by a native SFX model, an installed adapter, or from finished cues.
+- **`Succy - Chain Upscale`**: the spatial upscale of a second pass, between that pass's Bridge `latent` and your sampler, for H3 latents (the sound branch kept). Three engines: **Model** (an H3 latent upscale model), **Math** (interpolation) or **Pixel** (VAE decode, an upscale model, encode again); `run` optional. Out come the bigger `latent` and its `noise`.
+- **`Succy - 🧬H3 Hybrid`** loads the H3 checkpoint (Hybrid = Motion + Voice layers, Single = Motion only). Its **Compiler safe** (`Auto`, the default) and the **Aimdo Safe Compiler** card of **`Succy - 🧩Model Patch`** keep patched H3 models running on ComfyUI builds where aimdo's malloc-graph compiler would crash.
+
+### 🖼️ MiniMax H3 Image (stills)
+- **One independent still per scene**, from the selected pictures only. Nothing is deleted when you switch the family: the video-only controls (First / Last, joins, voices, clips, audio) turn **grey** and come back as they were when you switch back.
+- **The result**: the Collect shows the stills as a gallery; click one for the **lightbox** (wheel = zoom around the mouse, drag = move, double click = fit, ← / → the others) and **⬇** downloads it.
+- **Distilled (PDD) checkpoints**: use **`lcm`** + **`simple`**, as many steps as the checkpoint's `pdd_steps` (6, for example) and **CFG 1.0**. The Bridge reads `pdd_steps` from the checkpoint and only *warns* when your sampler's steps differ: it never changes them. Load it with **`Succy - 🧬H3 Hybrid`** (Compiler safe on `Auto`) and keep **Aimdo Safe** on in your Model Patch; a `MiniMaxH3SigmaShift` inside a **Model Patch** is skipped by itself on a PDD grid (a console line says so).
 
 ### 🧹 Clean VRAM
 Passes anything straight through while it empties your VRAM on the way. Three moods: **soft** (clear the cache), **hard** (unload every model), **nuke** (and then some). Set a free-VRAM threshold and it only bothers when it needs to. It cleans on **every** Run, even when its own neighbours come out of the cache, and it never makes the stage after it start over. A live VRAM reading sits right on the node, and it reports how much it freed.
@@ -220,7 +283,8 @@ Every input and output name becomes a **chip**: click it and pick what to connec
 - **Live link**: Succy nodes ask each other for a reduced picture while you edit; the full size is computed only on Run, Copy and Download. Primitive (Image / Mask), Any, Load, Crop and Stitch send; Crop, Stitch, Load, Any and Preview receive. **Empty → Block** needs a ComfyUI that has `ExecutionBlocker` (anything recent); otherwise it hands out nothing, as in the plain mode.
 - **Smart cache**: the pack tells ComfyUI which values are really new. Change a row of a Pick Combo, a Primitive, a Multi Math... and only what *truly* changed runs again. Switch an Any to another branch with the same result downstream and the sampler stays asleep; the branches an Any doesn't pick don't run at all. A Preview between two stages doesn't redo the second one.
 - **Ctrl+Z without the freeze**: ComfyUI's own undo reloads the whole workflow at every step (up to a second of dead screen on a big graph). The pack puts the step back in place instead: wires and reroutes, nodes deleted or added, widget values (any node, not just mine), titles, bypass, colours, collapse, groups, even inside subgraphs and a deleted subgraph. Same history as ComfyUI's, just instant. The Monitor's *Ctrl+Z reloads* row counts the rare steps that still reload, and why.
-- **A quiet console**: my nodes keep their chatter out of ComfyUI's terminal. Want to hear them? *Settings → Succy Pack → Console → Talk*. Real errors always show.
+- **A quiet console**: my nodes keep their chatter out of ComfyUI's terminal. Want to hear them moan scene by scene? *Settings → Succy Pack → Debug → Console talk*. Sending me a bug report? Switch on *Diagnostic lines* too: one `SUCCY_*` line per scene, everything I need to see what happened in the dark. Warnings and real errors always show.
+- **LLM Request** talks to the server you type (and only on Run or 👂 Test). Its buttons list / test only servers on your PC or LAN; an API key is read from an environment variable you name (`key_env`), never stored in the workflow. Cache and test results: ComfyUI's `user/succy/llm/`.
 - **Regex safety**: install the optional `regex` package and Multi Parse gets a real 2-second timeout. Without it, dangerous nested patterns are refused instead.
 - **Reboot from the menu** relaunches ComfyUI with the same command line plus `--disable-auto-launch`, so the browser isn't opened a second time. **Force Stop**'s inside-the-thread interrupt is the same `InterruptProcessingException` ComfyUI uses for its own Stop: the run ends as "interrupted", nothing else is touched.
 - **If a ComfyUI frontend update ever breaks something** the pack draws or patches: press Ctrl+Shift+D (the Monitor says which piece and which file), or switch the whole UI layer off with `SuccyKill.on()` in the console + F5 (`?succy=off` in the address does it for one visit). The nodes keep working with plain ComfyUI widgets. A console line also warns you when your frontend is newer than the one the pack was tested on.
@@ -235,6 +299,10 @@ If my nodes made your nights a little more fun, you know where to find me: **[ko
 
 ## 💋 Rights
 
-© 2026 **Succubus Vyper** ([succubus-vyper](https://github.com/succubus-vyper)). Released under the **MIT License with attribution** (see [LICENSE](LICENSE)).
+© 2026 **Succubus Vyper** ([succubus-vyper](https://github.com/succubus-vyper)). Released under the **GNU GPL v3.0**, the licence of ComfyUI itself, with one extra term: **keep my name on it** (see [LICENSE](LICENSE) and [NOTICE](NOTICE)).
 
-Take it, use it, fork it, learn from it, build on it, even sell what you make with it. Just one thing, darling: **credit me** where your users can see it, something like *"Based on ComfyUI-Succy-Pack by Succubus Vyper"* with a link back here. And if it's only an *idea* of mine that seduced you, a little *"inspired by Succubus Vyper"* is the polite way to say thank you. Borrowing is flattering; borrowing without a kiss on the cheek is just rude. 😈
+Take it, use it, fork it, learn from it, build on it, even sell what you make with it. Two things, darling: **what you build on my code stays open** (GPL, source included, same licence), and **my name stays on it**, where your users can see it, something like *"Based on ComfyUI-Succy-Pack by Succubus Vyper"* with a link back here. And if it's only an *idea* of mine that seduced you, a little *"inspired by Succubus Vyper"* is the polite way to say thank you. Borrowing is flattering; borrowing without a kiss on the cheek is just rude. 😈
+
+*Version 0.1.0 and everything before it, up to the release of 9 November 2026, stays under the old MIT License with attribution. From 0.2.0 on, it's the GPL.*
+
+Standing on lovely shoulders: **Scott Mudge** (the H3 hybrid finding) and **madebyollin** (taehv). Details in [NOTICE](NOTICE).

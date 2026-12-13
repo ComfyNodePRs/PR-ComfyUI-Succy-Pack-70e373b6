@@ -14,6 +14,7 @@ from server import PromptServer
 
 from _succy_common import live_or_none, refused, same_origin, LiveWait, door_values, after_wait, gate_hold, live_job, live_touch, ram_holder, stop_key, stop_route, value_memo, say, wait_here   # the shared drawer (loaded once by __init__.py)
 # the picture helpers moved to the shared picture drawer (D-156): Load & Resize uses them too. Same functions, old names.
+from _succy_image import dressed as _dressed, export_image as _export_image, graph_texts as _graph_texts   # D-607: the ⚙ of ⬇
 from _succy_image import (display_id as _display_id, png_bytes as _png_bytes, snap as _snap, mp_size as _mp_size, resize as _resize,
                           prep_mask as _prep_mask, load_source as _load_source, decode_brush as _decode_brush, runmax as _runmax,
                           hex_rgb as _hex_rgb, grow as _grow, box1 as _box1, blur as _blur, load_mask as _load_mask,
@@ -137,12 +138,21 @@ if _FIRST_LOAD:
         nid, which = str(request.query.get("node_id", "")), request.query.get("which", "")
         if which not in _DOWNLOADS:
             return web.json_response({"error": f"unknown output '{which}'"}, status=400)
-        outs, err = await _outs_for(request, nid, which)
+        try:
+            opts = await request.json()
+        except Exception:
+            opts = {}
+        outs, err = await _outs_from(opts if isinstance(opts, dict) else {}, nid, which)
         if err:
             return err
         if outs.get(which) is None:                        # straight_img exists only for a box with dragged corners (D-188)
             return web.json_response({"error": "the straight cut needs a box with dragged corners (Ctrl + corner, or rotate)"}, status=400)
         try:
+            if _dressed(opts):      # D-609: the ⚙ beside ⬇ (format, quality, workflow). A PNG keeps the way back (succy_crop) whatever the toggle
+                way = _stitch_meta(outs.get("stitch"))
+                body, name, ctype = await asyncio.to_thread(live_job, _export_image, outs[which], opts, f"{outs.get('stem') or 'crop'}_{which}",
+                                                            _graph_texts(opts.get("graph")), {"succy_crop": way} if way else None, (opts.get("widgets") or {}).get("solid_color"))
+                return web.Response(body=body, content_type=ctype, headers={"Content-Disposition": f'attachment; filename="{name}"', "X-Succy-Dressed": "1"})
             body = await asyncio.to_thread(live_job, _png_bytes, outs[which], _stitch_meta(outs.get("stitch")))
         except Exception as exc:
             return web.json_response({"error": f"could not encode {which}: {exc}"}, status=500)
@@ -238,12 +248,16 @@ if _FIRST_LOAD:
                 if v is None:
                     return web.json_response({"error": f"the {inp.replace('_', ' ')} comes from a wire: run the node once, then copy / download"}, status=404)
                 wired[inp] = v
+        stem = f"{outs.get('stem') or 'stitch'}_stitched"
         try:
             img = await asyncio.to_thread(live_job, _stitch_now, st, wired, widgets)
+            if _dressed(data):      # D-607: the ⚙ beside ⬇ (format, quality, workflow): made here, the browser leaves it as it is
+                body, name, ctype = await asyncio.to_thread(live_job, _export_image, img, data, stem, _graph_texts(data.get("graph")), None, data.get("bg"))
+                return web.Response(body=body, content_type=ctype, headers={"Content-Disposition": f'attachment; filename="{name}"', "X-Succy-Dressed": "1"})
             body = await asyncio.to_thread(live_job, _png_bytes, img)
         except Exception as exc:
             return web.json_response({"error": str(exc).replace(_TAG, "").strip()}, status=400)
-        name = f"{outs.get('stem') or 'stitch'}_stitched.png"
+        name = f"{stem}.png"
         return web.Response(body=body, content_type="image/png", headers={"Content-Disposition": f'attachment; filename="{name}"'})
 
 

@@ -48,6 +48,14 @@ def _is_in_loop(dynprompt, unique_id) -> bool:
             closed = False
             for end in ends:
                 flow = dynprompt.get_node(end).get("inputs", {}).get("flow")
+                # A one-input pass-through can carry the signed flow into its End.
+                visited = set()
+                while _is_link(flow) and flow[0] not in visited and cls(flow[0]) not in (*_LOOP_STARTS, *_LOOP_ENDS):
+                    visited.add(flow[0])
+                    upstream = [v for v in dynprompt.get_node(flow[0]).get("inputs", {}).values() if _is_link(v)]
+                    if len(upstream) != 1:
+                        break
+                    flow = upstream[0]
                 if _is_link(flow) and flow[0] == start:
                     closed = True
                     break

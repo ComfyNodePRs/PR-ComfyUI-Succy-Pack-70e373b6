@@ -20,7 +20,7 @@ try:
 except Exception:          # ComfyUI ships it; without it the ceiling can't measure and stays off
     psutil = None
 
-CONFIG = {"ceiling_gb": 0.0, "memo_gb": 2.0, "models": False, "loop_free": True}   # loop_free: D-381
+CONFIG = {"ceiling_gb": 0.0, "memo_gb": 2.0, "models": False, "loop_free": True, "census": False}   # loop_free: D-381 · census: D-407
 STATE = {"hooked": False, "why": "", "frees": 0, "runs": 0, "last": None}
 _lock = threading.Lock()
 
@@ -35,8 +35,10 @@ def rss():
         return None
 
 
-def configure(ceiling_gb=None, memo_gb=None, models=None, loop_free=None):
+def configure(ceiling_gb=None, memo_gb=None, models=None, loop_free=None, census=None):
     with _lock:
+        if census is not None:
+            CONFIG["census"] = bool(census)
         if loop_free is not None:
             CONFIG["loop_free"] = bool(loop_free)
         if ceiling_gb is not None:
@@ -134,6 +136,8 @@ def _models_bytes():
 # Her case: two Runs of 15 tiles fine, the third stuck at step 0 (VRAM full): something stays from one Run to the next. The line
 # splits the card: driver "used" (everything, ComfyUI's dynamic loading included) / torch tensors alive in Python / the part of
 # them reachable from ComfyUI's output cache / the pack's own. A gc walk of 1-2 s at the END of a Run only, never during it.
+# D-407: behind a switch, OFF by default (setting "Succy.RAM.Census"). The walk reads every Python object alive, so each Run, even a
+# fully cached one, ended 1-2 s late; the culprit it was written to catch was another program. She only strips the room when asked.
 CENSUS = {"runs": 0, "last": None, "history": []}
 _WALK_MAX = 3_000_000
 
@@ -398,7 +402,7 @@ def loop_pass(dynprompt=None, unique_id=None, index=0, total=1, start_id=None, b
         LOOP["passes"].append(rec)
         del LOOP["passes"][:-_PASSES_MAX]
         g = lambda k: f"{(rec.get(k) or 0) / _GB:.2f}"
-        print(f"[Succy Loop] {start_id} pass {rec['pass']}/{total} · {rec['s']} s · VRAM used {g('vram_used')} GB (torch {g('alloc')}, "
+        say(f"[Succy Loop] {start_id} pass {rec['pass']}/{total} · {rec['s']} s · VRAM used {g('vram_used')} GB (torch {g('alloc')}, "
             f"models {g('models_vram')}) · RAM {g('ram')} GB · let go {freed} outputs" + (f" ({why})" if why else ""))
         return rec
     except Exception as e:
@@ -427,10 +431,11 @@ def _wrap_execute(orig):
             return orig(self, *a, **k)
         finally:
             RUN["executor"] = None
-            try:
-                census(self)                                   # D-386: before the ceiling touches anything
-            except Exception:
-                pass
+            if CONFIG["census"]:                               # D-407: 1-2 s per Run, only when she asked for the line
+                try:
+                    census(self)                               # D-386: before the ceiling touches anything
+                except Exception:
+                    pass
             try:
                 after_run(self)
             except Exception as e:
@@ -493,7 +498,7 @@ def _routes():
             return refused()
         try:
             body = await request.json()
-            cfg = configure(body.get("ceiling_gb"), body.get("memo_gb"), body.get("models"), body.get("loop_free"))
+            cfg = configure(body.get("ceiling_gb"), body.get("memo_gb"), body.get("models"), body.get("loop_free"), body.get("census"))
         except Exception as e:
             return web.json_response({"error": str(e)[:200]}, status=400)
         return web.json_response({"ok": True, "config": cfg})

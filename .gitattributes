@@ -1,0 +1,6 @@
+# D-698 (A3-013): esbuild copies every source, line endings included, into the map. LF everywhere = the same map on a
+# Windows checkout and on CI. — Succubus
+dev/src/** text eol=lf
+Succy_H3/limits.json text eol=lf
+js/succy-pack.js text eol=lf
+js/succy-pack.js.map text eol=lf

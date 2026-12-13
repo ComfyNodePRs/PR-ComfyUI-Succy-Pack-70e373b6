@@ -4,6 +4,8 @@
 #   POST /succy/menu/force_stop  -> clear the queue, interrupt, and if the job won't listen: an interrupt thrown INSIDE the worker
 #   POST /succy/menu/reboot      -> restart ComfyUI WITHOUT auto-launch: no new browser tab, the tab that asked reloads itself
 #   GET/POST /succy/console      -> may the nodes talk in ComfyUI's console (D-311, the page sends its setting at boot and on change)
+#   GET/POST /succy/kill         -> the pack's interface off until ComfyUI restarts (D-617: its web folder out of ComfyUI's list, in memory)
+#                                   body {"on": true} = off at the next F5 · {"on": false} = back at the next F5 (console: fetch, see below)
 # (the soft Free VRAM left the menu in D-361: it lives in the Clean VRAM node)
 # Hard VRAM, Clear Queue and Interrupt use ComfyUI's own routes (/free, /queue, /interrupt) from the page.
 # She says when to stop, and she means it.
@@ -16,7 +18,7 @@ import time
 from aiohttp import web
 from server import PromptServer
 
-from _succy_common import TALK, refused as _refused, same_origin, set_talk
+from _succy_common import TALK, refused as _refused, same_origin, set_talk, set_trace, web_kill
 
 BOOT_ID = f"{os.getpid()}-{time.time():.3f}"
 
@@ -117,7 +119,7 @@ def _restart():
 
 @PromptServer.instance.routes.get("/succy/console")
 async def _console_get(request):
-    return web.json_response({"talk": TALK["on"]})
+    return web.json_response({"talk": TALK["on"], "trace": TALK["trace"]})
 
 
 @PromptServer.instance.routes.post("/succy/console")
@@ -128,7 +130,45 @@ async def _console_set(request):
         body = await request.json()
     except Exception:
         body = {}
-    return web.json_response({"talk": set_talk(body.get("talk"))})
+    if "talk" in body:
+        set_talk(body["talk"])
+    if "trace" in body:
+        set_trace(body["trace"])
+    return web.json_response({"talk": TALK["on"], "trace": TALK["trace"]})
+
+
+_WEB_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "js")   # the pack's WEB_DIRECTORY
+
+
+def _web_dirs():
+    import nodes                                # ComfyUI's own module: the dict GET /extensions reads at every request
+    return nodes.EXTENSION_WEB_DIRS
+
+
+@PromptServer.instance.routes.get("/succy/kill")
+async def _kill_get(request):
+    return web.json_response(web_kill(_web_dirs(), _WEB_DIR))
+
+
+@PromptServer.instance.routes.post("/succy/kill")
+async def _kill_set(request):
+    # undo without a restart, from the browser console of a killed page:
+    #   fetch("/api/succy/kill", {method: "POST", body: '{"on": false}'}) then F5
+    if not same_origin(request):
+        return _refused()
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    on = body.get("on") if isinstance(body, dict) else None
+    if on not in (True, False):
+        return web.json_response({"error": "on must be true or false"}, status=400)
+    res = web_kill(_web_dirs(), _WEB_DIR, on)
+    if on and not res["killed"]:
+        print(f"[Succy Pack] kill: the pack's web folder was not in ComfyUI's list ({_WEB_DIR}): nothing switched off")
+    else:
+        print(f"[Succy Pack] kill switch {'ON until ComfyUI restarts' if on else 'OFF'}: reload the page (F5). {res['names']}")
+    return web.json_response(res)
 
 
 @PromptServer.instance.routes.post("/succy/menu/reboot")

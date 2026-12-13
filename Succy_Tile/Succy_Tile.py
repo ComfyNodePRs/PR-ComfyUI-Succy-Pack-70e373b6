@@ -1072,7 +1072,8 @@ def order_fix(allt, tiles, say=None):
     if len(cuts) != N:
         return allt
     O = _thumbs(torch.cat([F.interpolate(c.permute(0, 3, 1, 2), size=(ORDER_THUMB * 2, ORDER_THUMB * 2), mode="area").permute(0, 2, 3, 1) for c in cuts], 0))
-    R = _thumbs(allt[::B][:N].cpu())
+    O = O.cpu()
+    R = _thumbs(allt[::B][:N]).cpu()
     S = R @ O.T                                         # S[i, j]: returned tile i against the Split's piece j
     best = S.argmax(1)
     told = [i for i in range(N) if float(R[i].abs().sum()) > 0 and float(O[i].abs().sum()) > 0]

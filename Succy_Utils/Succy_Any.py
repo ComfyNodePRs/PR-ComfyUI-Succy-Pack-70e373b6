@@ -344,10 +344,29 @@ class Succy_Any:
         present = [n for n in wired if n in kw]                            # muted / bypassed upstream = not in the prompt at all
         if _uses(d, prompt, unique_id) & {"list", "batch", "count"}:
             return [n for n in present if kw.get(n) is None]
-        t = _target(d, kw, wired) if str(d.get("mode")) != "auto" else (present[0] if present else None)
+        if str(d.get("mode")) == "auto":
+            return self._auto_next(present, kw, prompt)
+        t = _target(d, kw, wired)
         return [t] if t in present and kw.get(t) is None else []
 
+    def _auto_next(self, present, kw, prompt):
+        """Auto = the first wire that brings something. One socket at a time, top to bottom: a socket already asked that is STILL
+        None was computed and came back empty (another Any on Empty = none, an optional output) -> the next one is asked (D-410).
+        Before, only the first socket was ever asked: an empty first wire left `picked` empty with a good second wire waiting.
+        The memory lives one Run (run() clears it; a new prompt object clears it too) — she never asks twice, she just moves on."""
+        seen = getattr(self, "_asked", None)
+        if seen is None or seen[0] is not prompt:
+            seen = self._asked = (prompt, set())
+        for n in present:
+            if kw.get(n) is not None:
+                return []                                   # something arrived: that is the one, nothing below it is needed
+            if n not in seen[1]:
+                seen[1].add(n)
+                return [n]
+        return []
+
     def run(self, data="", unique_id=None, prompt=None, **kw):
+        self._asked = None                                 # auto's memory of the sockets it asked for lasts one Run (D-410)
         d = _data(data)
         uses = _uses(d, prompt, unique_id)
         wired = _wired(d, kw)
@@ -375,10 +394,15 @@ class Succy_Any:
             live_touch()
 
         # outputs follow the frontend's layout (batch may be gone, then count slides into its place)
-        by = {"picked": picked, "list": items if "list" in uses else [], "batch": glued, "count": count}
+        native = str(d.get("type") or "").upper() in ("IMAGE", "MASK") and "list" in uses
+        listed = items if "list" in uses else []
+        if native and not listed:
+            # a NATIVE list with no item gives ComfyUI nothing to run the next node on (an index error far from here): hand out
+            # ONE nothing instead, the same nothing `picked` gives (None = no cable, or the blocker with Empty = block) (D-410)
+            listed = [_nothing(d)]
+        by = {"picked": picked, "list": listed, "batch": glued, "count": count}
         layout = [o for o in _csv(d.get("outs")) if o in by] or ["picked", "list", "batch", "count"]
         result = tuple(by[o] for o in layout) + (None,) * (4 - len(layout))
-        native = str(d.get("type") or "").upper() in ("IMAGE", "MASK") and "list" in uses
         self.OUTPUT_IS_LIST = tuple(native and o == "list" for o in layout) + (False,) * (4 - len(layout))
         ui = {"picked": [IN_NAMES.index(name) + 1 if name in IN_NAMES else 0], "count": [count]}
         return {"ui": ui, "result": result}

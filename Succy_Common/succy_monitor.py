@@ -9,6 +9,7 @@
 # Loaded by succy_canvas_menu.py (so __init__.py stays untouched). She watches everything, darling: that's how she knows when to strike.
 import os
 import shutil
+import sys
 import threading
 import time
 
@@ -169,15 +170,244 @@ def read_ram(models):
         return None
 
 
+# --- D-484: the "sleeping GPU" recorder ------------------------------------------------------------------------------------------
+# Her H3 Runs stop for 2-3 min while a model loads and the tiles go dark (= 3 readings in a row timed out). Each reading says which
+# driver call it is in (_mark); the first timeout opens a record: the stuck call and its age, how many readings are piled up in the
+# thread pool, the process CPU over the 3 s (busy or waiting) and where ComfyUI's worker thread is (its Python stack: the frame in
+# execution.py's chain). The record closes on the first reading that answers again. GET /succy/monitor/stall reads it AFTERWARDS:
+# opening the console or switching window may wake the GPU, so nothing is measured from the page during the stall.
+STALL = {"inflight": 0, "cur": None, "last": [], "longest": None, "count": 0}
+_phases = {}                                  # thread id -> (call it is in, since)
+_stall_lock = threading.Lock()
+
+
+def _mark(phase):
+    me = threading.get_ident()
+    if me in _phases:                         # only readings started by timed_snapshot (a direct snapshot() leaves no trace)
+        _phases[me] = (phase, time.monotonic())
+
+
+def worker_stack(depth=8):
+    """Innermost frames of ComfyUI's worker thread (the one with execution.py in its stack), innermost first; [] when idle."""
+    import traceback
+    me = threading.get_ident()
+    for tid, frame in list(sys._current_frames().items()):
+        if tid == me:
+            continue
+        try:
+            st = traceback.extract_stack(frame)
+        except Exception:
+            continue
+        if any(f.filename.replace("\\", "/").endswith("/execution.py") or f.filename == "execution.py" for f in st):
+            return [f"{os.path.basename(f.filename)}:{f.lineno} {f.name}" for f in reversed(st[-depth:])]
+    return []
+
+
+def timed_snapshot(tiles=None):
+    """snapshot() counted in flight, with its call marks cleaned up when it returns (however late)."""
+    with _stall_lock:
+        STALL["inflight"] += 1
+    _phases[threading.get_ident()] = ("start", time.monotonic())
+    try:
+        return snapshot(tiles)
+    finally:
+        _phases.pop(threading.get_ident(), None)
+        with _stall_lock:
+            STALL["inflight"] -= 1
+
+
+def stall_seen(cpu0, t0):
+    """A reading did not answer in time: open (or feed) the current record."""
+    now = time.monotonic()
+    cur = STALL["cur"]
+    if cur is None:
+        cur = STALL["cur"] = {"at": time.strftime("%H:%M:%S"), "t0": t0, "timeouts": 0, "stuck": [], "inflight_max": 0,
+                              "cpu_core_pct": [], "worker_tops": {}, "worker_first": None, "worker_last": None}
+    cur["timeouts"] += 1
+    ages = sorted(((p, now - s) for p, s in list(_phases.values())), key=lambda x: -x[1])
+    cur["stuck"] = [f"{p} {a:.0f}s" for p, a in ages[:4]]
+    cur["inflight_max"] = max(cur["inflight_max"], STALL["inflight"])
+    if len(cur["cpu_core_pct"]) < 30:                 # 100 = one core flat out, ~0 = everybody waiting
+        cur["cpu_core_pct"].append(round(100.0 * (time.process_time() - cpu0) / max(1e-3, now - t0)))
+    st = worker_stack()
+    top = st[0] if st else "worker idle (no execution.py in any thread)"
+    if top in cur["worker_tops"] or len(cur["worker_tops"]) < 12:
+        cur["worker_tops"][top] = cur["worker_tops"].get(top, 0) + 1
+    cur["worker_first"] = cur["worker_first"] or st
+    cur["worker_last"] = st
+
+
+def stall_over():
+    """A reading answered again: close the record (kept, last 3)."""
+    cur = STALL["cur"]
+    if cur is None:
+        return
+    cur["dur_s"] = round(time.monotonic() - cur.pop("t0"))
+    cur["ended"] = time.strftime("%H:%M:%S")
+    STALL["last"] = ([cur] + STALL["last"])[:3]
+    STALL["count"] += 1
+    # the 3-4 s blips of a busy sampler push a real 2-min sleep out of "last": the longest one stays until ComfyUI restarts
+    if STALL["longest"] is None or cur["dur_s"] >= STALL["longest"]["dur_s"]:
+        STALL["longest"] = cur
+    STALL["cur"] = None
+
+
+def stall_report(ring=60):
+    cur = STALL["cur"]
+    live = None
+    if cur is not None:
+        live = {k: v for k, v in cur.items() if k != "t0"}
+        live["dur_s"] = round(time.monotonic() - cur["t0"])
+    fz = {k: FROZEN[k] for k in ("on", "beats", "count", "longest", "err")}
+    fz["last"] = FROZEN["last"][:1]
+    return {"ring": RING["rows"][-int(ring):] if ring else [], "frozen": fz, "inflight": STALL["inflight"], "count": STALL["count"], "longest": STALL["longest"], "now": live,
+            "last": STALL["last"][:1], "worker_now": worker_stack(4)}
+
+
+# --- D-484b: the WHOLE process frozen (her 2nd paste: a 3 s timer fired 77 s late, the page got no answer) -----------------------
+# The recorder above needs the GIL, the one thing a frozen process does not give. faulthandler's watchdog is a C thread: it dumps
+# every thread's Python stack WITHOUT the GIL. The loop re-arms it every BEAT s (a dead-man switch): while the loop lives it never
+# fires; frozen, it dumps every ARM s into its own file. The next beat (late = how long the loop was gone) reads what was dumped
+# and keeps it, so the stack of the call holding everybody is seen DURING the freeze, not after. It runs with the tab hidden too.
+import faulthandler
+import re
+
+BEAT, ARM, LATE = 2.0, 8.0, 5.0
+FROZEN = {"on": False, "beats": 0, "count": 0, "longest": None, "last": [], "err": ""}
+_dump = {"f": None, "size": 0, "next": 0.0}
+_FRAME = re.compile(r'File "(.*?)", line (\d+) in (\S+)')
+_IDLE = ("wait", "select", "_worker", "get", "accept", "_recv_into", "recv_into", "sleep", "run_forever", "_run_once", "poll")
+
+
+def parse_dump(text, depth=7):
+    """faulthandler's text -> [dump: [{"thread", "frames"}]], frames innermost first as "file:line func"; only the threads that
+    are doing something (the idle pool / queue waiters are dropped) and always ComfyUI's worker (execution.py) and the loop."""
+    dumps = []
+    for chunk in re.split(r"Timeout \([^)]*\)!", text):
+        threads = []
+        for block in re.split(r"\n(?=(?:Current thread|Thread) 0x)", chunk):
+            head = block.strip().split("\n", 1)[0]
+            if not head.startswith(("Current thread", "Thread")):
+                continue
+            fr = [(os.path.basename(f.replace("\\", "/")), ln, fn) for f, ln, fn in _FRAME.findall(block)]
+            files = [f for f, _l, _n in fr]
+            key = "execution.py" in files or "base_events.py" in files or any("succy" in f.lower() for f in files)
+            if not fr or (not key and fr[0][2] in _IDLE):
+                continue
+            role = "worker" if "execution.py" in files else ("loop" if "base_events.py" in files else "other")
+            threads.append({"thread": role + (" (current)" if head.startswith("Current") else ""),
+                            "frames": [f"{f}:{ln} {fn}" for f, ln, fn in fr[:depth]]})
+        if threads:
+            dumps.append(threads)
+    return dumps
+
+
+def _dump_file():
+    if _dump["f"] is None:
+        import tempfile
+        _dump["f"] = open(os.path.join(tempfile.gettempdir(), f"succy_frozen_{os.getpid()}.txt"), "a+")
+    return _dump["f"]
+
+
+def beat(now=None):
+    """One heartbeat of the loop: what the watchdog dumped since the last one (if anything) + re-arm it."""
+    now = time.monotonic() if now is None else now
+    f = _dump_file()
+    late = now - _dump["next"] if _dump["next"] else 0.0
+    size = os.fstat(f.fileno()).st_size
+    if size > _dump["size"]:
+        f.flush()
+        f.seek(_dump["size"])
+        dumps = parse_dump(f.read())
+        rec = {"at": time.strftime("%H:%M:%S"), "late_s": round(late), "dumps": len(dumps),
+               "first": dumps[0] if dumps else [], "last": dumps[-1] if len(dumps) > 1 else []}
+        FROZEN["count"] += 1
+        FROZEN["last"] = ([rec] + FROZEN["last"])[:3]
+        if FROZEN["longest"] is None or rec["late_s"] >= FROZEN["longest"]["late_s"]:
+            FROZEN["longest"] = rec
+        if size > 4 * 1024 * 1024:                      # the file never grows past a few MB
+            f.truncate(0)
+            size = 0
+    _dump["size"] = size
+    faulthandler.dump_traceback_later(ARM, repeat=True, file=f)
+    _dump["next"] = now + BEAT
+    FROZEN["beats"] += 1
+
+
+# --- D-484c: the "soft" block (her 3rd paste: tiles ON, fans low, stuck, YouTube starts it again) -------------------------------
+# Neither recorder above fires then (loop and readings answer). So every beat writes ONE row, no trigger: where the worker is, the
+# process CPU since the last beat, how many /stats readings the page asked (0 = page hidden / monitor off) and the slowest, the
+# GPU load of the last reading (no new driver call here) and the Windows timer resolution (a background program may get 15.6 ms
+# ticks until another one, a playing video for instance, asks for 1 ms). Same worker frame + same timer = one row, counted.
+RING = {"rows": [], "cpu": None, "req": 0, "req_ms": 0, "gpu": None}
+RING_MAX = 160
+
+
+def timer_res_ms():
+    """The system timer resolution in ms (Windows), None elsewhere or when unknown."""
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+        lo, hi, cur = ctypes.c_ulong(), ctypes.c_ulong(), ctypes.c_ulong()
+        ctypes.windll.ntdll.NtQueryTimerResolution(ctypes.byref(lo), ctypes.byref(hi), ctypes.byref(cur))
+        return round(cur.value / 10000.0, 2)
+    except Exception:
+        return None
+
+
+def ring_row(now=None):
+    now = time.monotonic() if now is None else now
+    cpu_now = time.process_time()
+    last = RING["cpu"]
+    RING["cpu"] = (now, cpu_now)
+    cpu = round(100.0 * (cpu_now - last[1]) / max(1e-3, now - last[0])) if last else None
+    st = worker_stack(2)
+    w = " < ".join(st) if st else "idle"
+    tr = timer_res_ms()
+    g = RING["gpu"]
+    gpu = g[1] if g and now - g[0] < 10 else None
+    req, ms = RING["req"], RING["req_ms"]
+    RING["req"], RING["req_ms"] = 0, 0
+    rows = RING["rows"]
+    if rows and rows[-1]["w"] == w and rows[-1]["tr"] == tr and (rows[-1]["req"] > 0) == (req > 0):
+        r = rows[-1]
+        r["n"] += 1
+        r["cpu"] = max(r["cpu"] or 0, cpu or 0)
+        r["req"] += req
+        r["ms"] = max(r["ms"], ms)
+        if gpu is not None:
+            r["gpu"] = gpu
+    else:
+        rows.append({"t": time.strftime("%H:%M:%S"), "n": 1, "w": w, "cpu": cpu, "req": req, "ms": ms, "gpu": gpu, "tr": tr})
+        del rows[:-RING_MAX]
+
+
+def start_beats(loop):
+    """The heartbeat on the server's loop (once)."""
+    if FROZEN["on"]:
+        return
+    FROZEN["on"] = True
+
+    def tick():
+        try:
+            beat()
+            ring_row()
+        except Exception as e:                          # a recorder never breaks the server
+            FROZEN["err"] = f"{type(e).__name__}: {e}"
+        loop.call_later(BEAT, tick)
+    loop.call_soon_threadsafe(tick)
+
+
 def _gpu_nvml(handle):
     nv = nvml()
     out = {"load": None, "temp": None, "watts": None, "watts_max": None}
     if nv is None or handle is None:
         return out
-    for key, fn in (("load", lambda: nv.nvmlDeviceGetUtilizationRates(handle).gpu),
-                    ("temp", lambda: nv.nvmlDeviceGetTemperature(handle, 0)),       # 0 = NVML_TEMPERATURE_GPU
-                    ("watts", lambda: round(nv.nvmlDeviceGetPowerUsage(handle) / 1000.0, 1)),
-                    ("watts_max", lambda: round(nv.nvmlDeviceGetEnforcedPowerLimit(handle) / 1000.0, 1))):
+    for key, fn in (("load", lambda: _mark("nvml:load") or nv.nvmlDeviceGetUtilizationRates(handle).gpu),
+                    ("temp", lambda: _mark("nvml:temp") or nv.nvmlDeviceGetTemperature(handle, 0)),       # 0 = NVML_TEMPERATURE_GPU
+                    ("watts", lambda: _mark("nvml:watts") or round(nv.nvmlDeviceGetPowerUsage(handle) / 1000.0, 1)),
+                    ("watts_max", lambda: _mark("nvml:limit") or round(nv.nvmlDeviceGetEnforcedPowerLimit(handle) / 1000.0, 1))):
         try:
             out[key] = fn()
         except Exception:
@@ -201,6 +431,7 @@ def _nvml_handle(i):
     nv = nvml()
     if nv is None:
         return None
+    _mark("nvml:handle")
     try:
         bus = _pci_bus_string(torch.cuda.get_device_properties(i))
         if bus:
@@ -227,6 +458,7 @@ def read_gpus(models, with_nvml=True):
     if torch is None:
         return []
     try:
+        _mark("cuda:is_available")
         if not torch.cuda.is_available():
             return []
         n = int(torch.cuda.device_count())
@@ -235,11 +467,14 @@ def read_gpus(models, with_nvml=True):
     gpus = []
     for i in range(n):
         try:
+            _mark("cuda:mem_get_info")
             free, total = torch.cuda.mem_get_info(i)
+            _mark("cuda:memory_reserved")
             reserved = torch.cuda.memory_reserved(i)
             mine = sum(m[1] for m in models if m[3] == f"cuda:{i}" or (i == 0 and m[3] == "cuda"))
             s = split_vram(total, free, reserved, mine)
             if i not in _names:
+                _mark("cuda:device_name")
                 _names[i] = torch.cuda.get_device_name(i)
             g = {"index": i, "name": _names[i], "total": _gb(total), "pct": _pct(s["used"], total),
                  **{k: _gb(v) for k, v in s.items()}}
@@ -303,13 +538,14 @@ def snapshot(tiles=None):
     """tiles: families the page shows (cpu, ram, vram, gpu, hdd) or None for all. A source nobody shows is not touched."""
     want = (lambda k: True) if tiles is None else (lambda k: k in tiles)
     gpu_wanted = want("vram") or want("gpu")
+    _mark("models")
     models = loaded_models() if (want("ram") or gpu_wanted) else []
     return {
         "v": 1,
-        "cpu": read_cpu(temp_too=True) if want("cpu") else None,
-        "ram": read_ram(models) if want("ram") else None,
+        "cpu": _mark("cpu") or read_cpu(temp_too=True) if want("cpu") else None,
+        "ram": _mark("ram") or read_ram(models) if want("ram") else None,
         "gpus": read_gpus(models, with_nvml=want("gpu")) if gpu_wanted else [],
-        "disks": read_disks() if want("hdd") else [],
+        "disks": _mark("disks") or read_disks() if want("hdd") else [],
         "models": [{"name": m[0], "vram": _gb(m[1]), "ram": _gb(m[2]), "device": m[3]} for m in models],
         "nvml": bool(nvml()) if want("gpu") else False,
     }
@@ -325,11 +561,51 @@ except Exception:
 @PromptServer.instance.routes.get("/succy/monitor/stats")
 async def _monitor_stats(request):
     import asyncio
+    if not FROZEN["on"]:
+        start_beats(asyncio.get_running_loop())          # fallback if the start below found no loop
+    t0, cpu0 = time.monotonic(), time.process_time()
     try:
         # D-385: in a thread, 3 s at most: a CUDA / NVML reading stuck behind a full card must not freeze the server's loop
-        snap = await asyncio.wait_for(asyncio.to_thread(snapshot, parse_tiles(request.rel_url.query.get("tiles"))), 3.0)
+        snap = await asyncio.wait_for(asyncio.to_thread(timed_snapshot, parse_tiles(request.rel_url.query.get("tiles"))), 3.0)
+        stall_over()
+        RING["req"] += 1
+        RING["req_ms"] = max(RING["req_ms"], round((time.monotonic() - t0) * 1000))
+        loads = [g.get("load") for g in snap.get("gpus") or [] if g.get("load") is not None]
+        if loads:
+            RING["gpu"] = (time.monotonic(), loads[0])
         return web.json_response(snap)
     except asyncio.TimeoutError:
+        RING["req"] += 1
+        RING["req_ms"] = max(RING["req_ms"], round((time.monotonic() - t0) * 1000))
+        try:
+            stall_seen(cpu0, t0)
+        except Exception:
+            pass
         return web.json_response({"v": 1, "error": "the GPU did not answer in 3 s (stuck?)"}, status=503)
     except Exception as e:
         return web.json_response({"v": 1, "error": str(e)}, status=500)
+
+
+@PromptServer.instance.routes.get("/succy/monitor/stall")
+async def _monitor_stall(request):
+    """D-484: the record of the last "sleeping GPU" (read after it woke up), answered from the loop: no driver call here."""
+    try:
+        try:
+            n = int(request.rel_url.query.get("ring", "60"))
+        except Exception:
+            n = 60
+        if not FROZEN["on"]:
+            import asyncio
+            start_beats(asyncio.get_running_loop())
+        return web.json_response(stall_report(n))
+    except Exception as e:
+        return web.json_response({"error": str(e)}, status=500)
+
+
+try:                                                      # D-484b: the heartbeat starts with the server
+    import asyncio as _asyncio
+    _loop = getattr(PromptServer.instance, "loop", None)
+    if isinstance(_loop, _asyncio.AbstractEventLoop):
+        start_beats(_loop)
+except Exception as _e:
+    FROZEN["err"] = f"not started: {_e}"
