@@ -85,13 +85,13 @@ def fps():
     return float(_mods()[0].const("FPS"))
 
 
-def scenes(wire):
+def scenes(wire, canvas=None):
     """The Director's wire -> the scenes as H3's plan renders them (time, refs, attach) + the Director's final prompt."""
     core, P, _R = _mods()
     project = wire.get("project") if isinstance(wire, dict) else None
     if not isinstance(project, dict) or not project.get("segments"):
         raise RuntimeError("Scene Bridge: the Director's wire has no scenes. Wire the Director's `run` output.")
-    pl = P.plan(project, {"exists": lambda f: True})
+    pl = P.plan(project, {"exists": lambda f: True, "canvas": canvas if wire.get("match_edit_enabled", True) else None})
     prompts = wire.get("prompts") or []
     own = wire.get("scenes") if isinstance(wire.get("scenes"), list) else []     # the Scenes' own dicts (seed, ping pong)
     out = []
@@ -125,7 +125,8 @@ def scenes(wire):
         key = s["key"]
         if plan is not s or text != orig_text:
             key = hashlib.sha256((str(key) + "\0fx-split-v1\0" + str(text)).encode("utf-8")).hexdigest()
-        out.append({"n": s["n"], "prompt": str(text or ""), "key": key, "attach": attach,
+        out.append({**({"canvas": pl["canvas"]} if "canvas" in pl else {}),
+                    "n": s["n"], "prompt": str(text or ""), "key": key, "attach": attach,
                     "chained": attach != "New shot", "time": s["time"], "plan": plan,
                     "ping_pong": turn, "prev_turn": prev_turn, **({"rewind": True} if rewind else {})})
     return out
@@ -522,7 +523,7 @@ def after(scene, latent):
     """What a new take keeps beside its latent: the last 22 frames still latent (the next scene's Latent relay), on the CPU."""
     core, P, _R = _mods()
     t = scene["time"]
-    return {"tail": core.tail(latent, t["render"], P.TRIM, t.get("tail_drop", 0)) if t["render"] >= P.TRIM else None, "time": t,
+    return {"tail": core.tail(latent, t["render"], P.TRIM, t.get("tail_drop", 0)) if P.hands_tail(t) else None, "time": t,
             "stamp": _mods()[2].render_stamp()}                        # D-541: the settings it was made under (not in its key)
 
 
@@ -614,6 +615,29 @@ def _pinned_note(sc, be, seam, n):
         seam["own_voice"] = None
 
 
+def _edit_sound(sc):
+    """R45: the Edit source's ♪ owns this scene's sound."""
+    return bool(((sc.get("plan") or {}).get("effective") or {}).get("edit_sound"))
+
+
+def _original_sound(be, sc, made, seconds):
+    """D-751: the Edit source's own sound in place of the one H3 made after it, at the take's rate, as long as the kept frames."""
+    R = _mods()[2]
+    try:
+        # The effective source survives pass-2 reference filtering and latent audio changes.
+        ref = sc["plan"]["effective"].get("edit_id") or next(
+            x["ref"] for x in sc["plan"]["refs"] if x.get("clip_role") == "edit")
+        au = be.clip_sound(ref, seconds)
+    except Exception as e:                          # never a Collect stopped after the sampling: said, H3's sound as it came
+        print(f"[Succy H3] scene {sc['n']}: ⚠ the Edit source's own sound is NOT put back ({type(e).__name__}: {e})")
+        return made
+    if au is None:
+        print(f"[Succy H3] scene {sc['n']}: ⚠ the Edit source has no sound to put back: H3's stays.")
+        return made
+    sr = int((made or au)["sample_rate"])
+    return {"waveform": R._align_wave(au, sr), "sample_rate": sr}
+
+
 def film(scene_list, takes, ctx):
     """Every take decoded, its head cut, glued with its sound. Latent relay (D-463, the core's way): scene 2's first `drop` frames
     are scene 1's last ones, held in place by the noise_mask, so the hard cut on its frame `drop` drops a repeat, not a repaint:
@@ -643,6 +667,8 @@ def film(scene_list, takes, ctx):
         joined, before = before if sc.get("attach") != "New shot" else None, None
         # a copied or Sync track IS that file in the take's sound: no background of H3's to lend
         own, holes, lend = sounds[-1], [], not st or any(st.get(k) for k in ("fx", "mix", "guide", "read_only"))
+        if _edit_sound(sc):                         # the only sound of the scene, and none of H3's to lend
+            sounds[-1], lend = _original_sound(be, sc, sounds[-1], frames[-1].shape[0] / fps), False
         if plan.get("fx_windows"):
             # her effects' files back where they were held, FIRST: a BG laid after is heard inside the windows too
             try:
@@ -671,6 +697,8 @@ def film(scene_list, takes, ctx):
                                         return
                                     nx = scene_list[k]          # the scene after: its take is made, its whole decode
                                     nplan = nx.get("plan") or {}
+                                    if _edit_sound(nx):
+                                        return
                                     nst = nx.get("soundtrack") or nplan.get("soundtrack") or {}
                                     if nst and not any(nst.get(x) for x in ("fx", "mix", "guide", "read_only")):
                                         return                  # a copied track lends nothing, as above
@@ -779,7 +807,7 @@ def film(scene_list, takes, ctx):
         bus_gain = float(ctunes["continuous_bed_bus"])
         if bus_gain > 0.0 and hasattr(R, "continuous_bed_bus") and not any(
                 (sc.get("soundtrack") or (sc.get("plan") or {}).get("soundtrack") or {}).get(k)
-                for sc in scene_list for k in ("lock", "mix")):
+                for sc in scene_list for k in ("lock", "mix")) and not any(_edit_sound(sc) for sc in scene_list):
             sounds = R.continuous_bed_bus(sounds, [sc.get("attach") or "New shot" for sc in scene_list], gain=bus_gain)
         fade = bool(ctunes["cut_crossfade"])
     film_audio = R.glue_audio(ctx["scene_cuts"], sounds, fade=fade, pre_rolls=pre_rolls if fade else None)
@@ -861,7 +889,7 @@ def _apply_original_track(frames, film_audio, scene_list, ctx, fps):
         frame_end += int(fr.shape[0])
         b_out = min(out_w.shape[-1], sample_of(frame_end, out_sr, fps))
         sl = by_scene.get(int(sc.get("n") or 0))
-        if not sl or sl.get("mode") == "Skip" or b_out <= a_out:
+        if not sl or sl.get("mode") == "Skip" or b_out <= a_out or _edit_sound(sc):      # R45: no Under below the Edit's own sound
             continue
         want = b_out - a_out
         if int(fr.shape[0]) != sl["end_f"] - sl["start_f"]:

@@ -29,7 +29,7 @@ import director_cast as C  # noqa: E402
 import director_inputs as inputs
 import director_scene as S  # noqa: E402
 import director_llm as L  # noqa: E402
-from director_media import clip_of, from_input, save_images, save_voices  # noqa: E402,F401
+from director_media import clip_of, from_input, save_images, save_voices, trim_of  # noqa: E402,F401
 
 from _succy_common import say  # noqa: E402
 
@@ -120,7 +120,7 @@ class Succy_Scene:
                 c = clip_of(v)
                 if c is None:
                     notes.append(f"{n}: not a file on disk, left out (load it with a video loader).")
-                ports[n] = [c] if c else []
+                ports[n] = [{**c, **trim_of(v)}] if c else []
         spaces = {}
         for key, _role, _kinds, _max in S.SPACES:
             if still and key != "refs":
@@ -135,11 +135,15 @@ class Succy_Scene:
             notes += [f"{key}: {x}" for x in more]
             spaces[key] = [dict(m, kind="image") for m in imgs] + [dict(m, kind="clip") for m in clips] + \
                           [dict(m, kind="voice") for m in voices]
-        prev_n = len(S.chain_of(prev))
+        before = S.chain_of(prev)
+        prev_n = len(before)
         try:
             sc, more = S.scene(story, prompt_source, duration, attach, options, spaces, unique_id, prev_n=prev_n, seed=scene_seed)
         except ValueError as e:
             raise ValueError(f"{_TAG} {e}")
+        if before and (before[-1].get("ping_pong") or (before[-1].get("preflight") or {}).get("edit_time")):
+            sc, _ = S.resolve_scene(sc, n=prev_n + 1, context=S.previous_join(before[-1]))
+            more.extend(x["text"] for x in sc["preflight"]["notes"] if x["rule"] in ("R41", "R47"))
         notes += more
         enh = {}
         try:
@@ -149,15 +153,16 @@ class Succy_Scene:
         # D-429: a Text scene asks nothing (the Director does not write it); per block: ✨ on = the DIRECTOR's engine (D-496 A:
         # written on the wire, asked with every other ✨ of the film), ✨ off = her words, here
         ask = {}
-        for b, kinds in (("pics", ("image",)), ("audio", ("sound",))):
+        for b, kinds in S.BLOCK_KINDS.items():           # D-746: the pictures' block reads the References' clips too
             if sc["source"] == "Text":
                 break
             if o[b + "_on"]:
-                if any(it["kind"] in kinds for it in sc["media"]):
+                if any(it["kind"] in kinds for it in S.all_media(sc)):
                     ask[b] = True
-                enh[b] = S.peek_media(sc["media"], cache(), kinds=kinds, system=sysm, scene_s=sc["duration"], still=still)
+                enh[b] = S.peek_media(sc["media"], cache(), kinds=kinds, system=sysm, scene_s=sc["duration"], still=still,
+                                      windows=S.face_windows(sc) if b == "pics" and not still else None)
             elif o[b + "_text"]:
-                enh[b], more = S.own_text(sc["media"], kinds, o[b + "_text"])
+                enh[b], more = S.own_text(S.all_media(sc), kinds, o[b + "_text"])
                 notes += [f"{b}: {x}" for x in more]
         if ask:                                    # what the Director's ✨ needs; it takes these off before the writer (D-437)
             sc["enhance"], sc["folder"] = ask, folder
@@ -168,10 +173,17 @@ class Succy_Scene:
         if sc["source"] == "LLM" and not sc["story"]:
             notes.append("No story: the LLM will invent a fitting moment.")
         rep = {"n": n, "source": sc["source"], "media": len(sc["media"]), "summary": S.summary(sc), "notes": notes,
-               "duration": sc["duration"], "chained": S.chained(prev_n, attach), "enhance": enh,
+               "clips": {m["tag"]: {"file": os.path.basename(m["file"]),
+                                    **{k: m[k] for k in ("w", "h", "dur_s", "has_sound") if k in m}}
+                         for m in sc["media"] if m["kind"] == "clip"},
+               "duration": sc["duration"], **({"edit": sc["edit"]} if sc.get("edit") else {}),
+               "preflight": sc["preflight"], "chained": sc["preflight"]["effective"]["chained"], "enhance": enh,
                "keep": {b: S.kept_text(enh.get(b)) for b in ("pics", "audio")},
                "ports": {p: len(v) for p, v in ports.items()},
                "stamp": f"{time.time():.6f}"}     # D-498: a report ComfyUI sends again (cached) is told from a new one
+        if still:
+            rep["edit_pictures"] = {m["tag"]: {"w": m.get("w"), "h": m.get("h")}
+                                    for m in sc["media"] if m.get("image_role") == "edit" and m["k"] == 1}
         say(f"{_TAG} scene {n}: {sc['source']} · {rep['summary']}")
         return {"ui": {"scene_report": [json.dumps(rep)]}, "result": (out,)}
 

@@ -4,8 +4,11 @@
 #  it). Same picture = same PNG = same hash = same cache, every Run.     #
 #    save_images(IMAGE batch, folder)   one PNG per picture              #
 #    save_voices(AUDIO, folder)         one WAV per item of the batch    #
+#    trim_of(VIDEO)                     its trim {in_s, out_s}           #
+#    video_length(path, in_s, out_s)    the seconds of its own frames    #
 #    clip_of(VIDEO)                     a VIDEO loaded from a file ->    #
-#                                       {file, hash, dur_s?}             #
+#                                       {file, hash, has_sound?, dur_s?} #
+#    clip_seconds(path)                 a clip's frame duration    #
 #    wav_piece(path, start, dur, dir)   D-467: the part of a WAV a scene #
 #                                       uses (what the ✨ hears)          #
 #    sound_onset(path)                  D-572: when the loud event of a  #
@@ -13,6 +16,7 @@
 #  numpy + PIL only (no torch import: a tensor is read with .detach()).  #
 #  Nothing is ever written twice. She hates repeating herself.           #
 # ====================================================================== #
+from functools import lru_cache
 import hashlib
 import io
 import os
@@ -53,7 +57,7 @@ def save_images(images, folder):
             px = np.repeat(px, 3, axis=-1)
         buf = io.BytesIO()
         Image.fromarray((px[..., :3] * 255.0 + 0.5).astype(np.uint8)).save(buf, "PNG")
-        out.append(keep(buf.getvalue(), ".png", folder))
+        out.append(dict(keep(buf.getvalue(), ".png", folder), w=px.shape[1], h=px.shape[0]))
     return out
 
 
@@ -78,17 +82,114 @@ def clip_of(video):
         path = None
     if not isinstance(path, str) or not os.path.isfile(path):
         return None
-    h = hashlib.sha1(str(os.path.getsize(path)).encode())
-    with open(path, "rb") as f:
-        h.update(f.read(4 << 20))
-    out = {"file": path, "hash": h.hexdigest()[:16]}
+    return {"file": path, "hash": _hash_big(path), **video_metadata(path)}
+
+
+def trim_of(video):
+    """The cut a VIDEO carries (a trim node before the Scene) -> {in_s, out_s} in the file's seconds, {} when it is whole. Only
+    an Edit source reads it (D-749): a reference clip is read as before."""
+    window = getattr(video, "get_active_trim_window", None)
+    if not callable(window):
+        return {}
+    start, dur = window() or (0, None)
+    start = start or 0
+    if not start and not dur:
+        return {}
+    return {"in_s": round(float(start), 6), **({"out_s": round(float(start + dur), 6)} if dur else {})}
+
+
+def video_metadata(path, in_s=None, out_s=None):
+    """Count exactly the packets the decoder sees, without decoding images. Container duration can include an audio tail."""
     try:
-        d = video.get_duration()
-        if d:
-            out["dur_s"] = round(float(d), 4)
+        stat = os.stat(path)
+        return dict(_probe(path, stat.st_mtime_ns, stat.st_size, in_s, out_s))
+    except OSError:
+        return {}
+
+
+def is_gif(path):
+    return str(path or "").lower().endswith(".gif")
+
+
+def is_animated_gif(path):
+    """True when `path` is a multi-frame GIF (> 1 frame)."""
+    if not is_gif(path):
+        return False
+    try:
+        from PIL import Image
+        with Image.open(path) as im:
+            return bool(getattr(im, "n_frames", 1) > 1)
     except Exception:
-        pass
-    return out
+        return False
+
+
+def _probe_gif(path, in_s, out_s):
+    """Animated GIF -> {has_sound: False, frames, fps, w, h, dur_s}; static 1-frame GIF -> {}."""
+    try:
+        from PIL import Image
+        with Image.open(path) as im:
+            n_frames = int(getattr(im, "n_frames", 1) or 1)
+            if n_frames <= 1:
+                return {}
+            w, h = im.size
+            start = max(0.0, float(in_s or 0.0))
+            end = float(out_s) if out_s is not None else None
+            t = 0.0
+            sel_frames = 0
+            sel_dur = 0.0
+            for i in range(n_frames):
+                im.seek(i)
+                ms = im.info.get("duration", 0)
+                d = (float(ms) / 1000.0) if (ms and float(ms) > 0) else 0.1
+                t0, t1 = t, t + d
+                t = t1
+                if end is not None and t0 >= end - 1e-9:
+                    break
+                ov_start = max(t0, start)
+                ov_end = min(t1, end) if end is not None else t1
+                if ov_end > ov_start + 1e-9:
+                    sel_frames += 1
+                    sel_dur += ov_end - ov_start
+            if sel_frames <= 0 or sel_dur <= 0.0:
+                return {"has_sound": False, "frames": 0, "fps": 0.0, "w": int(w), "h": int(h), "dur_s": 0.0}
+            return {
+                "has_sound": False,
+                "frames": sel_frames,
+                "fps": round(sel_frames / sel_dur, 4),
+                "w": int(w),
+                "h": int(h),
+                "dur_s": round(sel_dur, 6),
+            }
+    except Exception:
+        return {}
+
+
+@lru_cache(maxsize=128)
+def _probe(path, mtime_ns, size, in_s, out_s):
+    # The Scene, Director and face use the same measurement. A replacement or a new trim gets its own entry.
+    if is_gif(path):
+        return _probe_gif(path, in_s, out_s)
+    try:
+        with av.open(path) as c:
+            meta = {"has_sound": bool(c.streams.audio)}
+            st = c.streams.video[0] if c.streams.video else None
+            if st is None or not st.average_rate:
+                return meta
+            start = float(in_s or 0)
+            a = int(start / st.time_base)
+            b = int(float(out_s) / st.time_base) if out_s is not None else None
+            if a:
+                c.seek(a, stream=st)
+            n = sum(1 for p in c.demux(st) if p.pts is not None and p.pts >= a and (b is None or p.pts < b) and not p.is_discard)
+            return {**meta, "frames": n, "fps": float(st.average_rate), "w": st.width, "h": st.height,
+                    "dur_s": n / float(st.average_rate)}
+    except (av.error.FFmpegError, OSError):
+        return {}
+
+
+def video_length(path, in_s=None, out_s=None):
+    """D-749: the seconds of the video frames inside the trim."""
+    return video_metadata(path, in_s, out_s).get("dur_s")
 
 
 # ---------------------------------------------------------------- the drawer's files (D-421) ----------------------------------
@@ -116,6 +217,16 @@ def _hash_big(path):
     return h.hexdigest()[:16]
 
 
+def _sound_of(path):
+    """Compatibility for callers needing only the audio flag."""
+    meta = video_metadata(path)
+    return {"has_sound": meta["has_sound"]} if "has_sound" in meta else {}
+
+
+def clip_seconds(path):
+    return video_length(path)
+
+
 def from_input(rel, kind, base, folder):
     """A file she dropped in the drawer -> {file, hash[, dur_s]} like the sockets give, or None (missing / unsafe name).
     Pictures and voices are copied once, by content, next to the socket ones (same picture = same cache); a clip stays where
@@ -123,12 +234,24 @@ def from_input(rel, kind, base, folder):
     path = input_path(rel, base)
     if not path:
         return None
-    if kind == "clip" or os.path.splitext(path)[1].lower() in VIDEO_EXT:
-        return {"file": path, "hash": _hash_big(path)}
+    ext = os.path.splitext(path)[1].lower()
+    if kind == "clip" or ext in VIDEO_EXT or (ext == ".gif" and is_animated_gif(path)):
+        return {"file": path, "hash": _hash_big(path), **video_metadata(path)}
     with open(path, "rb") as f:
         data = f.read()
     out = keep(data, os.path.splitext(path)[1].lower() or ".bin", folder)
-    if kind == "voice" and path.lower().endswith(".wav"):
+    if kind == "image":
+        from PIL import Image
+        try:
+            with Image.open(io.BytesIO(data)) as photo:
+                # Match load_picture's EXIF transpose without decoding another full frame.
+                w, h = photo.size
+                if photo.getexif().get(274) in (5, 6, 7, 8):
+                    w, h = h, w
+                out.update(w=w, h=h)
+        except (OSError, ValueError, SyntaxError):
+            pass  # The usual loader handles unreadable files.
+    elif kind == "voice" and path.lower().endswith(".wav"):
         try:
             import wave
             with wave.open(io.BytesIO(data)) as w:

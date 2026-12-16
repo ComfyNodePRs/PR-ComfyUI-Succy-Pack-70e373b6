@@ -20,18 +20,25 @@ def check_model(model):
     H3.check_model(model, expected="minimax_h3_image")
 
 
-def scenes(wire):
+def scenes(wire, canvas=None):
     project = (wire or {}).get("project")
     if not project or not project.get("segments"):
         raise RuntimeError("Scene Bridge: wire the Director's run with at least one scene.")
     prompts = wire.get("prompts") or []
     result, unwritten = [], []
-    for i, plan in enumerate(profile.scenes(project)):
+    plans = profile.scenes(project, {"canvas": canvas if wire.get("match_edit_enabled", True) else None})
+    film = plans[0].get("canvas")
+    for note in (film or {}).get("notes", ()):
+        if note["level"] == "block":
+            raise RuntimeError(f"Scene Bridge: {note['rule']} {note['text']}")
+    for i, plan in enumerate(plans):
         text = (prompts[i] if i < len(prompts) else "") or plan["prompt"]
         if plan["values"]["prompt_source"] == "LLM" and not str(text).strip():
             unwritten.append(plan["n"])
         result.append({"n": plan["n"], "plan": plan, "prompt": text, "attach": "New shot",
-                       "chained": False, "key": {"family": NAME, "refs": plan["recipe"]["refs"]}})
+                       "chained": False, "key": dict(plan["recipe"])})
+        if film:
+            result[-1]["canvas"] = film
     if unwritten:                       # audit 03: an LLM scene with no words is never sampled (a Text scene is hers: it goes)
         raise RuntimeError(f"Scene Bridge: LLM scene(s) {', '.join(map(str, unwritten))} have no prompt written for their request as "
                            "it is now. Run the Director with Write all (or scene N on each), or write it in the Scene Inspector.")

@@ -65,10 +65,34 @@ def _input_path(name):
     return input_path(name, "file")
 
 
+def _gif_rgb(im):
+    from PIL import Image
+    rgba = im.convert("RGBA")
+    bg = Image.new("RGBA", rgba.size, (0, 0, 0, 255))
+    return Image.alpha_composite(bg, rgba).convert("RGB")
+
+
+def _gif_duration(path):
+    from PIL import Image
+    with Image.open(path) as im:
+        n = int(getattr(im, "n_frames", 1) or 1)
+        if n <= 1:
+            return None
+        total = 0.0
+        for i in range(n):
+            im.seek(i)
+            ms = im.info.get("duration", 0)
+            total += (float(ms) / 1000.0) if (ms and float(ms) > 0) else 0.1
+        return round(total, 6)
+
+
 def probe(name):
     """A Cast clip / sound in the input folder -> {dur_s, has_sound} (PyAV, header only: no decoding)."""
+    path = _input_path(name)
+    if str(path).lower().endswith(".gif"):
+        return {"dur_s": _gif_duration(path), "has_sound": False}
     import av
-    with av.open(_input_path(name)) as c:
+    with av.open(path) as c:
         dur = float(c.duration) / 1e6 if c.duration else None
         if dur is None:
             s = (c.streams.video or c.streams.audio or [None])[0]
@@ -101,8 +125,50 @@ def _video_api():
     return InputImpl, Types
 
 
+def _read_gif_video(path, start=0.0, duration=0.0):
+    """An animated GIF -> (frames [N,H,W,3] float32 0..1 at 24 fps, None)."""
+    import numpy as np
+    from PIL import Image
+    fps = float(core.const("FPS"))
+    start_s = max(0.0, float(start or 0.0))
+    dur_req = float(duration or 0.0)
+    end_s = (start_s + dur_req) if dur_req > 0.0 else None
+    frames_u8, ends = [], []
+    with Image.open(path) as im:
+        n_frames = int(getattr(im, "n_frames", 1) or 1)
+        t = 0.0
+        for i in range(n_frames):
+            im.seek(i)
+            im.load()
+            ms = im.info.get("duration", 0)
+            d = (float(ms) / 1000.0) if (ms and float(ms) > 0) else 0.1
+            t0, t1 = t, t + d
+            t = t1
+            if end_s is not None and t0 >= end_s - 1e-9:
+                break
+            if t1 <= start_s + 1e-9:
+                continue
+            frames_u8.append(np.asarray(_gif_rgb(im), dtype=np.uint8))
+            ends.append(min(t1, end_s) if end_s is not None else t1)
+    if not frames_u8:
+        raise ValueError(f"[Succy H3] GIF '{path}' has no frames in [{start_s}, {end_s}]")
+    sel_dur = max(0.0, ends[-1] - start_s)
+    n_out = max(1, int(round(sel_dur * fps)))
+    sampled = []
+    j, last_j = 0, len(frames_u8) - 1
+    for k in range(n_out):
+        tk = start_s + k / fps
+        while j < last_j and ends[j] <= tk + 1e-9:
+            j += 1
+        sampled.append(frames_u8[j])
+    arr = np.stack(sampled, axis=0).astype(np.float32) / 255.0
+    return torch.from_numpy(arr), None
+
+
 def _read_video(path, start=0.0, duration=0.0):
     """A video file -> (frames [N,H,W,3] at 24 fps, AUDIO or None)."""
+    if str(path or "").lower().endswith(".gif"):
+        return _read_gif_video(path, start=start, duration=duration)
     InputImpl, _T = _video_api()
     comp = InputImpl.VideoFromFile(path, start_time=float(start or 0.0), duration=float(duration or 0.0)).get_components()
     frames = comp.images[..., :3]
@@ -114,6 +180,39 @@ def _read_video(path, start=0.0, duration=0.0):
         frames = frames[idx]
     audio = comp.audio
     return frames, (dict(audio) if audio is not None else None)
+
+
+def _clip_sound(path, start, seconds):
+    """D-751: a clip's own sound from the frame the scene starts on (the first one at `start`, as _read_video picks it), exactly
+    `seconds` long: cut, or silence after its end. Its pictures are not kept. None = no audio stream it can decode."""
+    import av
+    with av.open(path) as c:
+        video = c.streams.video[0]
+        audio = next((s for s in reversed(c.streams.audio) if s.codec_context is not None), None)
+        if audio is None:
+            return None
+        first = int(float(start or 0.0) / video.time_base)
+        if first:
+            c.seek(first, stream=video)
+        resampler = av.AudioResampler(format="fltp")
+        origin, t0, n, parts = None, None, 0, []
+        for packet in c.demux(video, audio):
+            if packet.stream.type == "video":
+                if origin is None:
+                    origin = next((f.time for f in packet.decode() if f.pts >= first), None)
+                continue
+            for f in (x for raw in packet.decode() for x in resampler.resample(raw)):
+                t0 = f.time if t0 is None else t0
+                parts.append(torch.from_numpy(f.to_ndarray()))
+                n, sr = n + f.samples, f.sample_rate
+            if origin is not None and t0 is not None and t0 + n / sr >= origin + seconds:
+                break
+    if not parts or origin is None:
+        return None
+    w, at = torch.cat(parts, dim=-1)[None], int(round((origin - t0) * sr))
+    w = w[..., at:] if at >= 0 else torch.nn.functional.pad(w, (-at, 0))
+    want = int(round(float(seconds) * sr))
+    return {"waveform": torch.nn.functional.pad(w[..., :want], (0, max(0, want - w.shape[-1]))).contiguous(), "sample_rate": sr}
 
 
 VOICE_RMS = 0.1          # D-528: a voice reference at a speaking level (her file measured RMS 0.012, the others ~0.1)
@@ -611,6 +710,20 @@ def _pad_tail(audio, seconds):
     return {"waveform": torch.cat([w, w.new_zeros(*w.shape[:-1], n)], dim=-1), "sample_rate": sr} if n > 0 else audio
 
 
+def edit_clip(frames, audio, t):
+    """D-749: the Edit source as H3 gets it: exactly the frames the scene keeps, then its last picture held up to the render (the
+    core would cut a shorter clip down to 17k + 5 and H3 would invent the rest), its sound followed by silence. In RAM only: the
+    clip in the Run's cache and the file stay as they are. decode() cuts the held frames off the take's end."""
+    keep, render = int(t["keep"]), int(t["render"])
+    if int(frames.shape[0]) != keep:
+        print(f"[Succy H3] Edit source: {int(frames.shape[0])} frames read, {keep} planned: "
+              + ("cut to the plan." if frames.shape[0] > keep else "its last picture is held for the rest."))
+    frames = frames[:keep]
+    if frames.shape[0] < render:
+        frames = torch.cat([frames, frames[-1:].expand(render - frames.shape[0], *frames.shape[1:])])
+    return frames, _pad_tail(_cut_audio(audio, 0.0, t["keep_s"]), t["render_s"])
+
+
 class Backend:
     """One Run of the Director: the four models on its wires + a small per-Run media cache."""
 
@@ -702,6 +815,10 @@ class Backend:
         a, b = float(item.get("in_s") or 0.0), item.get("out_s")
         return self._remember(("clip", item["id"]), lambda: _read_video(_input_path(item["file"]), a,
                                                                         (float(b) - a) if b is not None else 0.0))
+
+    def clip_sound(self, ref, seconds):
+        item = self._item(ref)
+        return _clip_sound(_input_path(item["file"]), item.get("in_s"), seconds)
 
     def sound(self, ref, start=0.0, length=None, loop=False):
         """A Cast sound cut [start, start + length). loop (D-521, the scene's track): past the file's end it goes round again
@@ -847,7 +964,7 @@ class Backend:
         del pos, neg, latent
         self.check()
         kept, kept_audio = self.decode(out, t)
-        tail_out = core.tail(out, t["render"], P.TRIM, t.get("tail_drop", 0)) if t["render"] >= P.TRIM else None
+        tail_out = core.tail(out, t["render"], P.TRIM, t.get("tail_drop", 0)) if P.hands_tail(t) else None
         del out
         return self._write(out_dir, kept, kept_audio, tail_out)
 
@@ -874,6 +991,8 @@ class Backend:
                     videos.append(carry)
                 elif it["kind"] == "video":
                     fr, au = self.clip_media(it["ref"])
+                    if it.get("clip_role") == "edit" and t.get("edit"):
+                        fr, au = edit_clip(fr, au, t)
                     videos.append((fr, au if it.get("sound_tag") else None))
                 elif it["kind"] == "audio" and it.get("track"):
                     # D-466: the Scene's track as a named <Audio N>, cut by us (the core encodes the whole file): from where the

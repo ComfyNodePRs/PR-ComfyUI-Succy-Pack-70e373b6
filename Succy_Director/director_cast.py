@@ -25,7 +25,8 @@ import os
 import time
 
 import director_llm as L
-from director_project import ACTORS, NAME, actor, canonical
+from director_project import ACTORS, NAME, actor, canonical, video_subject
+from director_scene import CLIP_RULE, clip_timeline, clip_plan, clip_words
 
 VERSION = 1
 MAX_STACK_SLOTS = 16
@@ -57,9 +58,13 @@ TYPE_QUESTIONS = {
              "brushwork or line, the surface texture, the colour palette and its temperature, the logic of light and contrast, "
              "and how stylised the forms are. Ignore what the pictures depict: their people, objects, poses and scenes are not "
              "part of the style.",
+    # D-750: Video Subject — temporal clip reading using CLIP_RULE's principles (D-429: no examples, no closed lists)
+    "Video": ("Describe this video clip for a video model. " + CLIP_RULE
+              + " Anchor each observed change to its supplied frame timestamp, preserving MM:SS.mmm precision."),
 }
 PLAIN = " Answer with ONE plain paragraph, at most 120 words: no title, no preamble, no list, no markdown."   # D-426
 PLAIN_VIEW = " Answer with ONE plain paragraph, at most 70 words: no title, no preamble, no list, no markdown."  # D-743: one view
+PLAIN_CLIP = " Answer with ONE plain paragraph: no title, no preamble, no list, no markdown."                  # D-750: clip word cap follows clip_words()
 NO_EYES = "the Director's engine does not see pictures: plug one that sees on 'engine_sees', or write the look yourself (✨ off)"
 NO_ENGINE = "no engine on the Director that sees: plug a Succy LLM on its 'engine_sees'"
 NEEDS_RUN = "✨ at the next Director Run"          # D-496 A: the Character asks nobody, the Director does its ✨
@@ -71,9 +76,16 @@ OPTIONS = {
     "system": "",                                 # D-437: the ✨ system ("" / ours = our question alone; else her .md)
     "sex": "-",                                   # D-578: M / F next to the name: the writer's pronouns + the voice's key
     "subject_type": "Character",                  # D-740: Character / Creature act; Cloth / Item / Background are worn, held, stood in; Style = how it is rendered
+    "clip_role": "reference",                     # D-750: default role when Subject type is Video ("reference" | "edit")
+    "enhance_split": "",                          # D-761: "" = type default ("each" for Background, "together" for others) | "together" | "each"
+    "focus_mode": "",                             # D-761: "" = type default ("global" for Style unless legacy per-photo focus exists, else "per_photo") | "per_photo" | "global"
+    "global_focus": "",                           # D-761: shared ✨ focus text used when effective focus_mode == "global"
 }
 SEXES = ("-", "M", "F")
-SUBJECT_TYPES = ("Character", "Creature", "Cloth", "Item", "Background", "Style")
+CLIP_ROLES = ("reference", "edit")
+ENHANCE_SPLITS = ("", "together", "each")
+FOCUS_MODES = ("", "per_photo", "global")
+SUBJECT_TYPES = ("Character", "Creature", "Cloth", "Item", "Background", "Style", "Video")
 KINDS = ("image", "clip", "voice")                # what a drawer row holds (D-421)
 TAG = {"image": "img", "clip": "clip", "voice": "voice"}
 PORT_KIND = {"image": "image", "voice": "voice", "clip": "clip"}     # socket name prefix -> row kind
@@ -98,7 +110,70 @@ def options_of(raw):
             out[k] = str(v if v is not None else "")
     if out["subject_type"] not in SUBJECT_TYPES:
         out["subject_type"] = "Character"
+    if out["clip_role"] not in CLIP_ROLES:
+        out["clip_role"] = "reference"
+    if out["enhance_split"] not in ENHANCE_SPLITS:
+        out["enhance_split"] = ""
+    if out["focus_mode"] not in FOCUS_MODES:
+        out["focus_mode"] = ""
     return out
+
+
+def effective_split(subject_type, enhance_split=""):
+    """D-761: 'each' for Background by default, 'together' for all other types; Video is always 'together'."""
+    if subject_type == "Video":
+        return "together"
+    if enhance_split in ("together", "each"):
+        return enhance_split
+    return "each" if subject_type == "Background" else "together"
+
+
+def effective_focus_mode(subject_type, focus_mode="", has_row_focus=False):
+    """D-761: 'global' for Style by default (unless legacy per-photo focus exists), 'per_photo' for others; Video is always 'per_photo'."""
+    if subject_type == "Video":
+        return "per_photo"
+    if focus_mode in ("per_photo", "global"):
+        return focus_mode
+    if subject_type == "Style":
+        return "per_photo" if has_row_focus else "global"
+    return "per_photo"
+
+
+def _split_of(p):
+    return effective_split(p.get("subject_type", "Character"), p.get("enhance_split", ""))
+
+
+def _focus_mode_of(p, by_id=None):
+    stype = p.get("subject_type", "Character")
+    fm = p.get("focus_mode", "")
+    has_row = False
+    if stype == "Style" and fm not in ("per_photo", "global") and by_id:
+        has_row = any(str((by_id.get(i) or {}).get("focus") or "").strip() for i in (p.get("images") or []))
+    return effective_focus_mode(stype, fm, has_row)
+
+
+def clip_meta(path):
+    """Header-only PyAV probe for a video file -> {has_sound, width?, height?, fps?, dur_s?} (empty dict on failure)."""
+    if not path or not os.path.isfile(path):
+        return {}
+    try:
+        import av
+        with av.open(path) as c:
+            meta = {"has_sound": bool(c.streams.audio)}
+            st = c.streams.video[0] if c.streams.video else None
+            if st is not None:
+                if getattr(st, "width", None) and getattr(st, "height", None):
+                    meta["width"] = int(st.width)
+                    meta["height"] = int(st.height)
+                if getattr(st, "average_rate", None):
+                    meta["fps"] = round(float(st.average_rate), 2)
+                if getattr(st, "duration", None) and getattr(st, "time_base", None):
+                    meta["dur_s"] = round(float(st.duration * st.time_base), 3)
+            if "dur_s" not in meta and getattr(c, "duration", None):
+                meta["dur_s"] = round(float(c.duration) / float(av.time_base), 3)
+            return meta
+    except Exception:
+        return {}
 
 
 # ---------------------------------------------------------------- the Cast ----------------------------------------------
@@ -149,7 +224,13 @@ def drawer(rows, port_media, read_file, kinds=None):
         extra = {"n": r["n"], "note": note}
         if k == "clip":
             extra["sound"] = r.get("sound", True) is not False
-        if k != "clip" and str(r.get("focus") or "").strip():          # a sound or a picture row: what the ✨ asks for this file
+        if k == "clip" and str(r.get("intent") or "").strip():
+            extra["intent"] = str(r["intent"]).strip()
+        if k == "clip" and r.get("clip_role") == "edit":               # the Scene's Edit source: absent = a reference (old rows)
+            extra["clip_role"] = "edit"
+        if k == "image" and r.get("image_role") == "edit":
+            extra["image_role"] = "edit"
+        if str(r.get("focus") or "").strip():                          # a sound, a picture or (D-746) a clip row: what the ✨ asks for this file
             extra["focus"] = str(r["focus"]).strip()
         if k == "voice" and isinstance(r.get("bg"), bool):             # the Scene's audio rows: BG (True) or FX (False)
             extra["bg"] = r["bg"]
@@ -198,12 +279,18 @@ def person(name, description="", images=(), voices=(), clip=None, opts=None, nod
             it = {"id": _mid(name, kind, m, k), "name": f"{name}_{label}{n}" + (f"_{m['j']}" if m.get("j") else ""),
                   "kind": cast_kind, "file": m["file"], "hash": m["hash"], "tag": tag_of(name, kind, n),
                   "note": str(m.get("note") or "").strip()}
-            for f in ("dur_s", "row_s"):
+            for f in ("dur_s", "row_s", "width", "height", "fps", "frames", "w", "h", "in_s", "out_s"):
                 if m.get(f) is not None:
                     it[f] = m[f]
             if kind == "clip":
                 it["sound"] = m.get("sound", True) is not False
-            if kind == "image" and m.get("focus"):          # her focus on this picture: the ✨ only (voices have none)
+                if m.get("has_sound") is not None:
+                    it["has_sound"] = bool(m["has_sound"])
+                if m.get("clip_role") in CLIP_ROLES:
+                    it["clip_role"] = m["clip_role"]
+                elif o["subject_type"] == "Video":
+                    it["clip_role"] = o["clip_role"]
+            if kind in ("image", "clip") and m.get("focus"):  # her focus on this picture/clip: the ✨ only (voices have none)
                 it["focus"] = m["focus"]
             if m.get("send") is False:                      # D-476: ➜ sampler off on a Character's row = the LLM reads it, H3 never gets it
                 it["send"] = False
@@ -224,6 +311,22 @@ def person(name, description="", images=(), voices=(), clip=None, opts=None, nod
          "enhance": enh, "node_id": str(node_id or "")}
     if stype != "Character":                     # D-740: a Character's item stays as before (the writer's cache keys)
         p["subject_type"] = stype
+    if stype == "Video":
+        p["clip_role"] = o["clip_role"]
+    if stype != "Video":
+        has_row_focus = any(str(m.get("focus") or "").strip() for m in (images or ()))
+        eff_split = effective_split(stype, o["enhance_split"])
+        eff_focus = effective_focus_mode(stype, o["focus_mode"], has_row_focus)
+        gfocus = str(o["global_focus"] or "").strip()
+        if eff_split != effective_split(stype, ""):
+            p["enhance_split"] = eff_split
+        if eff_focus == "global":
+            if o["focus_mode"] == "global" or gfocus:
+                p["focus_mode"] = "global"
+            if gfocus:
+                p["global_focus"] = gfocus
+        elif o["focus_mode"] == "per_photo" and stype == "Style":
+            p["focus_mode"] = "per_photo"
     if sysm:
         p["system"] = sysm
     if auto_name:
@@ -390,8 +493,8 @@ def question(block, own=False, sex="", subject_type="Character"):
     subject_type = D-740: what the pictures show (a Character keeps the question of before)."""
     if block == "images" and subject_type in TYPE_QUESTIONS:
         asks = CREATURE_SEX_ASK if subject_type == "Creature" else {}
-        return TYPE_QUESTIONS[subject_type] + asks.get(str(sex or "").upper(), "") + (
-            PLAIN_OWN if own else PLAIN_VIEW if subject_type == "Background" else PLAIN)
+        tail = PLAIN_OWN if own else (PLAIN_VIEW if subject_type == "Background" else PLAIN_CLIP if subject_type == "Video" else PLAIN)
+        return TYPE_QUESTIONS[subject_type] + asks.get(str(sex or "").upper(), "") + tail
     return QUESTIONS[block] + SEX_ASK.get(str(sex or "").upper(), "") + (PLAIN_OWN if own else PLAIN)
 
 
@@ -410,9 +513,23 @@ def enhance_key(p, block, what):
 
 
 def block_input(p, block, by_id):
-    """What a block is made of, as the cache sees it: the files' hashes (pictures / voices) or her text (description)."""
+    """What a block is made of, as the cache sees it: the files' hashes (pictures / clip / voices) or her text (description)."""
     if block == "images":
-        its = [by_id[i] for i in p.get("images") or [] if i in by_id]
+        ids = (p.get("clips") or [])[:1] if video_subject(p) else (p.get("images") or [])
+        its = [by_id[i] for i in ids if i in by_id]
+        if video_subject(p) and its:
+            it = its[0]
+            seconds = it.get("window_s", it.get("dur_s"))
+            if it.get("in_s") or it.get("out_s") is not None or seconds != it.get("dur_s"):
+                return [[it["hash"], it.get("note", ""), it.get("focus", ""), float(it.get("in_s") or 0),
+                         round(seconds, 6) if seconds is not None else None]]
+        if not video_subject(p) and _focus_mode_of(p, by_id) == "global":
+            if not its:
+                return []
+            base = ([[it["hash"], it.get("note") or ""] for it in its]
+                    if any(it.get("note") for it in its) else [it["hash"] for it in its])
+            gfocus = str(p.get("global_focus") or "").strip()
+            return {"items": base, "global_focus": gfocus} if gfocus else base
         if any(it.get("note") or it.get("focus") for it in its):  # D-421: her notes (and a row's focus) are part of what is described
             return [[it["hash"], it.get("note") or ""] + ([it["focus"]] if it.get("focus") else []) for it in its]
         return [it["hash"] for it in its]
@@ -421,13 +538,27 @@ def block_input(p, block, by_id):
 
 def notes_text(p, block, by_id):
     """Her notes on the files, for the ✨ question: "Picture 1: her face. Picture 2: back view.", then each picture's own focus
-    ("For picture 2: only the hat.") ("" when she wrote neither)."""
+    ("For picture 2: only the hat.") or global focus ("Focus: ...") ("" when she wrote neither)."""
     if block != "images":
         return ""
+    if video_subject(p):
+        its = [by_id[i] for i in (p.get("clips") or [])[:1] if i in by_id]
+        if not its:
+            return ""
+        it = its[0]
+        out = [f"What this clip is, in her words: {it['note'].rstrip('.')}."] if it.get("note") else []
+        if it.get("focus"):
+            out.append(f"Focus: {it['focus']}" + ("" if it["focus"][-1] in ".!?" else "."))
+        return " ".join(out)
     its = [by_id[i] for i in p.get("images") or [] if i in by_id]
     got = [f"Picture {k}: {it['note'].rstrip('.')}." for k, it in enumerate(its, 1) if it.get("note")]
     out = ["What each file is, in her words: " + " ".join(got)] if got else []
-    out += [f"For picture {k}: {it['focus']}" + ("" if it["focus"][-1] in ".!?" else ".") for k, it in enumerate(its, 1) if it.get("focus")]
+    if _focus_mode_of(p, by_id) == "global":
+        gfocus = str(p.get("global_focus") or "").strip()
+        if gfocus:
+            out.append(f"Focus: {gfocus}" + ("" if gfocus[-1] in ".!?" else "."))
+    else:
+        out += [f"For picture {k}: {it['focus']}" + ("" if it["focus"][-1] in ".!?" else ".") for k, it in enumerate(its, 1) if it.get("focus")]
     return " ".join(out)
 
 
@@ -459,10 +590,14 @@ def roles(engines):
     return {"writer": 0, "eyes": first("sees"), "ears": first("hears")}
 
 
-def _parts(p, block, by_id, read):
+def _parts(p, block, by_id, read, clip_ctx=None):
+    if clip_ctx:
+        it, f, _, moments, frame_mp = clip_ctx
+        start = float(it.get("in_s") or 0.0)
+        return L.video_frames(f, 0, max_side=0, max_mp=frame_mp, at=[start + t for t in moments])
     if block == "description":
         return []
-    ids = p.get("images") or []
+    ids = (p.get("clips") or [])[:1] if block == "images" and video_subject(p) else (p.get("images") or [])
     out = []
     for i in ids:
         it = by_id.get(i)
@@ -481,7 +616,7 @@ def default_read(item, block, mp=None):
     return L.image_part(f, max_mp=mp)
 
 
-def enhance_cast(wire, engines, servers, cache, *, read=None, notify=None, log=None, only=None, blocks=BLOCKS, role_map=None):
+def enhance_cast(wire, engines, servers, cache, *, read=None, notify=None, log=None, only=None, blocks=BLOCKS, role_map=None, windows=None):
     """✨ for every person of the Cast, block by block. engines = the SUCCY_LLM dicts (caps inside), servers = the same list as
     ready Servers (director_llm.server_of). Cache first (key = files / text + question + model); a
     block switched off passes as it is. Each result goes to the Character's face (notify(node_id, payload)).
@@ -504,7 +639,21 @@ def enhance_cast(wire, engines, servers, cache, *, read=None, notify=None, log=N
                 what = block_input(p, block, by_id)
                 if not what:
                     row.update(src="empty", note="nothing to describe")
-                elif p.get("subject_type") == "Background":
+                elif block == "images" and video_subject(p) and ("cast", p["id"]) in (windows or {}):
+                    # One reading per distinct interval. Never use another scene's description as a fallback.
+                    clip = by_id[p["clip"]]
+                    seen = clip["scene_seen"] = {}
+                    readings = {}
+                    for n, seconds in windows["cast", p["id"]].items():
+                        if seconds not in readings:
+                            scoped = {**by_id, p["clip"]: {**clip, "window_s": seconds}}
+                            result = dict(row)
+                            _one(p, block, e, block_input(p, block, scoped), scoped, rl, engines, servers, cache, read, result, log)
+                            readings[seconds] = result
+                        seen[str(n)] = readings[seconds]["text"]
+                    if readings:
+                        row = next((r for r in readings.values() if r["src"] == "llm"), next(iter(readings.values())))
+                elif block == "images" and not video_subject(p) and _split_of(p) == "each":
                     _views(p, block, e, by_id, rl, engines, servers, cache, read, row, log)
                 else:
                     _one(p, block, e, what, by_id, rl, engines, servers, cache, read, row, log)
@@ -530,22 +679,50 @@ def _one(p, block, e, what, by_id, rl, engines, servers, cache, read, row, log):
     model = (engines[who] or {}).get("model") or ""
     sysm = str(p.get("system") or "")
     base, q = enhance_key(p, block, what)        # D-437: another system = written again
-    key = model_key(base, model, L.settings_of(engines[who] or {}))   # D-436: another seed = written again
+    is_video = block == "images" and video_subject(p)
+    sett = L.settings_of(engines[who] or {})
+    clip_ctx = None
+    if is_video and read is default_read:
+        clips = [by_id[i] for i in (p.get("clips") or [])[:1] if i in by_id]
+        it = clips[0] if clips else None
+        f = (it or {}).get("file")
+        # dur_s already counts the packets inside the trim.
+        s = (it or {}).get("window_s", (it or {}).get("dur_s"))
+        if s is None and f and it.get("in_s") is None:
+            s = clip_meta(f).get("dur_s")
+        if not f or not os.path.isfile(f) or not s or s <= 0:
+            row.update(src="empty", note="the clip could not be read")
+            return
+        moments, frame_mp = clip_plan(s, (engines[who] or {}).get("frames_per_video"), (engines[who] or {}).get("image_mp"))
+        sett = "|".join(filter(None, [sett, f"clip:{len(moments)}:{frame_mp}"]))
+        clip_ctx = (it, f, s, moments, frame_mp)
+    key = model_key(base, model, sett)   # D-436: another seed = written again
     hit = cache.get(key)
     if hit and hit.get("text"):
         row.update(src="cache", text=hit["text"], model=model)
         return
-    mp = (engines[who] or {}).get("image_mp")
-    parts = _parts(p, block, by_id, (lambda it, b: default_read(it, b, mp)) if read is default_read else read)
-    if block != "description" and not parts:
-        row.update(src="empty", note="the files could not be read")
-        return
+    if clip_ctx:
+        it, f, s, moments, frame_mp = clip_ctx
+        parts = _parts(p, block, by_id, read, clip_ctx)
+        if len(parts) != len(moments):
+            row.update(src="empty", note="the clip could not be read (its frames)")
+            return
+    else:
+        mp = (engines[who] or {}).get("image_mp")
+        parts = _parts(p, block, by_id, (lambda it, b: default_read(it, b, mp)) if read is default_read else read)
+        if block != "description" and not parts:
+            row.update(src="empty", note="the files could not be read")
+            return
     text = q if block != "description" else q + "\n\nDescription: " + str(what)
+    if clip_ctx:
+        _it, _f, s, moments, _frame_mp = clip_ctx
+        text += "\n\nYou get the clip in this order: " + clip_timeline(moments, s, bool(sysm)) + "."
     told = notes_text(p, block, by_id)
     if told:
         text += "\n\n" + told
+    max_tokens = 3072 if sysm else (max(1024, clip_words(clip_ctx[2]) * 2) if clip_ctx else 1024)
     try:
-        got = L.ask_with_system(servers[who], model, sysm, text, parts, max_tokens=3072 if sysm else 1024, temperature=0.3)
+        got = L.ask_with_system(servers[who], model, sysm, text, parts, max_tokens=max_tokens, temperature=0.3)
     except L.LLMError as err:                    # D-432 (her rule): the LLM said no = the workflow stops, no empty description
         raise L.LLMError(f"✨ @{p.get('name', '?')} · {block}: {err} The workflow stopped here.")
     got = " ".join(str(got).split())
@@ -562,17 +739,22 @@ def _alone(p, i):
 
 
 def _views(p, block, e, by_id, rl, engines, servers, cache, read, row, log):
-    """D-743: a Background is described photo by photo (one ✨ per photo, cached on that photo alone): a scene that lights A+B
-    or B+C joins those views in the brief, no new call. Each text stays on its picture (`view`); the row = all the views."""
+    """D-743 / D-761: describe photo by photo (one ✨ per photo, cached on that photo alone); each text stays on its picture
+    (`view`); the row = all the views."""
+    fm = _focus_mode_of(p, by_id)
+    p_eff = {**p, "focus_mode": fm} if "focus_mode" not in p else p
     done = []
     for i in [i for i in p.get("images") or [] if i in by_id]:
         one = dict(row)
-        _one(_alone(p, i), block, e, block_input(_alone(p, i), block, by_id), by_id, rl, engines, servers, cache, read, one, log)
+        _one(_alone(p_eff, i), block, e, block_input(_alone(p_eff, i), block, by_id), by_id, rl, engines, servers, cache, read, one, log)
         if not one["text"]:
             row.update(src=one["src"], note=one["note"])
             return
         by_id[i]["view"] = one["text"]
         done.append(one)
+    if not done:
+        row.update(src="empty", note="nothing to describe")
+        return
     row.update(src="llm" if any(x["src"] == "llm" for x in done) else "cache", model=done[-1]["model"],
                text=L.views_text([by_id[i] for i in p["images"] if i in by_id]))
 
@@ -591,11 +773,13 @@ def peek(items, cache):
         else:
             what = block_input(p, b, by_id)
             hit = cache.get(enhance_key(p, b, what)[0]) if what else None
-            if what and p.get("subject_type") == "Background":         # D-743: its views, photo by photo
+            if what and b == "images" and not video_subject(p) and _split_of(p) == "each":  # D-743 / D-761: photo by photo
+                fm = _focus_mode_of(p, by_id)
+                p_eff = {**p, "focus_mode": fm} if "focus_mode" not in p else p
                 its = [by_id[i] for i in p["images"] if i in by_id]
-                hits = [cache.get(enhance_key(_alone(p, it["id"]), b, block_input(_alone(p, it["id"]), b, by_id))[0]) for it in its]
+                hits = [cache.get(enhance_key(_alone(p_eff, it["id"]), b, block_input(_alone(p_eff, it["id"]), b, by_id))[0]) for it in its]
                 hit = ({"text": L.views_text([{**it, "view": h["text"]} for it, h in zip(its, hits)]), "model": hits[-1].get("model", "")}
-                       if all(h and h.get("text") for h in hits) else None)
+                       if hits and all(h and h.get("text") for h in hits) else None)
             rows[b] = ({"src": "cache", "text": hit["text"], "model": hit.get("model", ""), "note": ""} if hit and hit.get("text")
                        else {"src": "wait", "text": "", "model": "", "note": NEEDS_RUN if what else "nothing to describe"})
     return rows

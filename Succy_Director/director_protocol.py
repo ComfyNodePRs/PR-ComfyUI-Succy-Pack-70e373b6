@@ -434,7 +434,8 @@ class SequenceDiary:
         return flips >= 1 and flips >= min(2, sides)
 
     def render_block(self, scene_n, *, joined, active_names, absent_names, raw_request,
-                     bare_names=(), prev_has_style=False, is_sync=False, skip_carried=False):
+                     bare_names=(), prev_has_style=False, is_sync=False, skip_carried=False,
+                     is_edit=False):
         """Return `(block_text, info_dict)` emitting only non-empty delta sections within `MAX_BLOCK_CHARS`."""
         active_list = [str(n) for n in (active_names or ()) if n]
         seen_in_seq = [
@@ -501,7 +502,7 @@ class SequenceDiary:
                 f"unless the REQUEST changes them): {self.style[:340]}"
             )
 
-        unmentioned = [
+        unmentioned = [] if is_edit else [                # D-749: what they do is in the source recording, nothing is added
             n for n in unmentioned_active(raw_request, active_list, bare_names=bare_names, seen_in_seq=seen_in_seq)
             if n.lower() not in exited_unmentioned
         ]

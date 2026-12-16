@@ -714,21 +714,30 @@ def _latents_print(lats):
     return tuple(out)
 
 
-def turn_of(ping_pong=False, reverse=False, audio_reverse=True, back_audio="repeat"):
+def turn_of(ping_pong=False, reverse=False, audio_reverse=True, back_audio="repeat", mute_audio=False):
     """The Collect's turn widgets (INPUT_IS_LIST: each one wrapped) -> film_turn's keywords."""
     b = _one(back_audio)
     return {"ping_pong": bool(_one(ping_pong)), "reverse": bool(_one(reverse)), "audio_reverse": bool(_one(audio_reverse)),
-            "back_audio": b if b in BACK_AUDIO else "repeat"}
+            "back_audio": b if b in BACK_AUDIO else "repeat", "mute_audio": bool(_one(mute_audio))}
 
 
 def turn_word(turn):
     """'ping pong · reverse · sound reversed' / '' (as glued): the Film line says what the outputs carry."""
     t = turn or {}
     if not (t.get("ping_pong") or t.get("reverse")):
-        return ""
+        return "muted" if t.get("mute_audio") else ""
     sound = "sound reversed" if t.get("audio_reverse") else ("way back muted" if t.get("ping_pong") and t.get("back_audio") == "mute"
                                                              else "sound as made")
-    return " · ".join([w for w, on in (("ping pong", t.get("ping_pong")), ("reverse", t.get("reverse"))) if on] + [sound])
+    return " · ".join([w for w, on in (("ping pong", t.get("ping_pong")), ("reverse", t.get("reverse"))) if on] + ["muted" if t.get("mute_audio") else sound])
+
+
+def _turn_outputs(images, audio, fps, mute_audio=False, **turn):
+    """Run and Refresh share this last step. Keep the glued film and pass latents intact."""
+    images, audio = film_turn(images, audio, fps, **turn)
+    if mute_audio and audio is not None:
+        import torch
+        audio = {**audio, "waveform": torch.zeros_like(audio["waveform"])}
+    return images, audio
 
 
 def _finished(images, audio, fps, fin, cuts, attaches, turn):
@@ -736,13 +745,13 @@ def _finished(images, audio, fps, fin, cuts, attaches, turn):
     rate X2..X4 is made only for the player, frame by frame while it is written (her 30 scenes X2 = 86.7 GB at once, 04/12):
     the outputs keep the film at its own fps. The Run never asks for it: it is the ⟳'s (her 05/12, post-production)."""
     if not SF.is_active(fin):
-        images, audio = film_turn(images, audio, fps, **turn)
+        images, audio = _turn_outputs(images, audio, fps, **turn)
         return images, audio, fps, "Off", (images, fps)
     images = _unpack(images) if str(getattr(images, "dtype", "")) == "torch.uint8" else images   # D-724: Finish works in float
     mult = fin["fps_mult"]
     images, audio, fps, info = SF.apply_finish(images, audio, fps, {**fin, "fps_mult": 1}, scene_cuts=cuts, attaches=attaches)
     turned = turn.get("ping_pong") or turn.get("reverse")    # a turned film has no shots where they were: no cut guard
-    images, audio = film_turn(images, audio, fps, **turn)
+    images, audio = _turn_outputs(images, audio, fps, **turn)
     if mult == 1:
         return images, audio, fps, info["finish"], (images, fps)
     frames, _cuts, engine = SF.fps_frames(images, None if turned else info["cuts"], mult, fin["fps_engine"],
@@ -757,7 +766,7 @@ def refresh_film(node_id, turn, job=None):
     if not got:
         return {"error": "no film in memory for this Collect (Memory Off, ComfyUI restarted, or pushed out): Run once with Memory RAM or Disk"}
     raw_turn = turn or {}
-    t = turn_of(**{k: raw_turn.get(k) for k in ("ping_pong", "reverse", "audio_reverse", "back_audio") if k in raw_turn})
+    t = turn_of(**{k: raw_turn.get(k) for k in ("ping_pong", "reverse", "audio_reverse", "back_audio", "mute_audio") if k in raw_turn})
     fin = SF.parse_finish(raw_turn["finish"] if "finish" in raw_turn else (got.get("finish") or {}))
     images, audio = got["film"]
     fin_active = SF.is_active(fin)
@@ -988,18 +997,19 @@ def _need_negative(dynprompt, bridge_id):
 # base_seed: what reaches the sampler is the scene's seed, in the key by itself (D-470: a Scene's own seed redoes only that scene)
 # preview / preview_mode: what she watches, never what the take is (D-478: Show / Hide redoes no scene)
 _SKIP_ON_BRIDGE = ("run", "state", "memory", "base_seed", "preview", "preview_mode",
-                  "pass_audio", "tunes", "keep_img_refs", "keep_audio_refs")     # D-628/D-671/D-694: only active overrides enter the take key
+                  "pass_audio", "tunes", "keep_img_refs", "keep_audio_refs", "edit_aspect")     # D-628/D-671/D-694: only active overrides enter the take key
 
 
 def _run_family(graph, nid):
-    """Follow the run wire for forecasts, where the executed adapter is not available."""
+    """Follow the run wire for forecasts, where the executed adapter is not available. D-752: None = the Director takes its family
+    from a wire, only the Run knows it (caps_of reads that as video: nothing is left out)."""
     seen = set()
     while nid not in seen:
         seen.add(nid)
         node = _node(graph, nid)
         inputs = node.get("inputs") or {}
         if node.get("class_type") == DIRECTOR_CLASS:
-            return ST.parse(inputs.get("options")).get("family", "")
+            return None if is_link(inputs.get("family")) else ST.parse(inputs.get("options")).get("family", "")
         link = inputs.get("run")
         if not is_link(link):
             break
@@ -1016,7 +1026,13 @@ def _image_graph(graph, nid):
     return not caps_of(_run_family(graph, nid))["time"]
 
 
-def _print_rows(dynprompt, collect_id, bridge_id, adapter=None):
+def _run_rows(dynprompt, collect_id, bridge_id, run):
+    scenes = run.get("scenes") or []
+    match = bool(scenes and (scenes[0].get("canvas") or {}).get("match"))
+    return _print_rows(dynprompt, collect_id, bridge_id, run.get("adapter"), match=match)
+
+
+def _print_rows(dynprompt, collect_id, bridge_id, adapter=None, match=False):
     """Sorted (class, settings, how it is wired) of every ancestor of the Collect, without ids: the original graph and its clones
     give the same print. A node reached only through the Bridge's `run` is the Director's business: left out."""
     if dynprompt is None:
@@ -1025,6 +1041,9 @@ def _print_rows(dynprompt, collect_id, bridge_id, adapter=None):
     skip = _SKIP_ON_BRIDGE + (_HIDDEN_LATER if _after_a_collect(dynprompt, (_node(dynprompt, bridge_id).get("inputs") or {}).get("run"))
                               else ())
     still = _still(_adapter(adapter)) if adapter else _image_graph(dynprompt, bridge_id)
+    if match:
+        # The effective canvas is in the H3 recipe, including a manual fallback on probe failure.
+        skip += ("width", "height", "multiple_of")
     if still:
         skip += ("audio_vae", "frames")
     return _rows_up(dynprompt, collect_id, lambda nid, k: (nid == bridge_id and k in skip) or
@@ -1054,7 +1073,7 @@ _HIDDEN_LATER = ("clip", "vae", "audio_vae", "width", "height", "megapixels", "s
 
 # D-583: the Collect's own settings shape only the FILM, never a take: flipping Ping pong must not redo a scene (⟳'s light Queue)
 # D-701: ✨ Finish too (it only works on the glued film): her X2 switched off had made all 30 scenes again
-_COLLECT_OWN = ("ping_pong", "reverse", "audio_reverse", "back_audio", "tunes", "finish", IMAGE_READ, VIDEO_ONLY)   # D-723/725
+_COLLECT_OWN = ("ping_pong", "reverse", "audio_reverse", "back_audio", "tunes", "finish", "mute_audio", IMAGE_READ, VIDEO_ONLY)   # D-723/725
 
 
 def _passes_through(ct):
@@ -1261,9 +1280,40 @@ def _node(dynprompt, nid):
         return {}
 
 
-def director_print(dynprompt, bridge_id):
+def _edit_mask(scene):
+    """The last plan tells Next Run which controls could not have changed this take."""
+    eff = (scene.get("plan") or {}).get("effective") or {}
+    if eff.get("edit_id"):
+        return {"id": eff["edit_id"], "sound": eff.get("edit_sound", False)}
+
+
+def _edit_options(options, mask, n):
+    if not isinstance(options, dict):
+        return options
+    inactive = {"first_items", "last_items", "fit", "speech_fit"}
+    if mask["sound"]:
+        inactive.update(("audio_items", "audio_on", "audio_text", "start"))
+    result = {k: v for k, v in options.items() if k not in inactive}
+    for key in ("refs_items", "cast", "cast_hold"):
+        if not isinstance(result.get(key), list):
+            continue
+        rows = []
+        for row in result[key]:
+            if isinstance(row, dict) and "intent" in row:
+                if key == "refs_items":
+                    edit = row.get("kind") == "clip" and mask["id"] == f"scene{n}_refs_clip{row.get('n')}_1"
+                else:
+                    edit = row.get("clip_role") == "edit"
+                if edit:
+                    row = {k: v for k, v in row.items() if k != "intent"}
+            rows.append(row)
+        result[key] = rows
+    return result
+
+
+def director_print(dynprompt, bridge_id, edit_masks=None):
     """-> {common, scenes: [one print per Scene, in film order], seeds: [int | None (auto) | "wire"], sources: [LLM / Text]},
-    or None when the Bridge's `run` does not come from a Succy Director fed by a plain chain of Succy Scenes."""
+    or None when the Bridge's `run` does not come from a Succy Director fed by Scenes or Stacks."""
     if dynprompt is None:
         return None
     link = (_node(dynprompt, bridge_id).get("inputs") or {}).get("run")
@@ -1294,25 +1344,52 @@ def director_print(dynprompt, bridge_id):
         if still and key == "options" and isinstance(out, dict):
             from director_inputs import visual_options
             return visual_options(ct, out)
+        if ct == SCENE_CLASS and key == "options" and isinstance(out, dict) and out.get("refs_items"):
+            # A saved Image Edit has no effect on a video forecast.
+            out["refs_items"] = [{k: v for k, v in r.items() if k != "image_role"} if isinstance(r, dict) else r
+                                 for r in out["refs_items"]]
         return out
 
     common_rows = _rows_up(dynprompt, did, lambda nid, k: (nid == did and k == "scenes") or inactive(nid, k), tidy)
     common = _digest(common_rows)
-    chain, seen, cur = [], set(), (d.get("inputs") or {}).get("scenes")
-    while is_link(cur):
+    chain, seen, todo = [], set(), [(d.get("inputs") or {}).get("scenes")]
+    while todo:
+        cur = todo.pop()
+        if not is_link(cur):
+            continue
         sid = cur[0]
-        s = _node(dynprompt, sid)
-        if s.get("class_type") != SCENE_CLASS or sid in seen:
+        if sid in seen:
             return None
-        chain.append(sid)
         seen.add(sid)
-        cur = (s.get("inputs") or {}).get("scenes")
+        s = _node(dynprompt, sid)
+        inputs = s.get("inputs") or {}
+        if s.get("class_type") == "Succy_Scene_Stack":
+            from director_cast import resolve_stack_entries
+            from director_scene import MAX_STACK_SLOTS
+            slots = [f"scene_{i}" for i in range(1, MAX_STACK_SLOTS + 1)]
+            present = [k for k in slots if is_link(inputs.get(k))]
+            entries = resolve_stack_entries(slots, inputs.get("stack"), present)
+            todo.extend(inputs[e["slot"]] for e in entries if e["on"])
+        elif s.get("class_type") == SCENE_CLASS:
+            chain.append(sid)
+            todo.append(inputs.get("scenes"))
+        else:
+            return None
     chain.reverse()
     out = {"common": common, "common_rows": common_rows, "scenes": [], "scene_rows": [], "seeds": [], "sources": [], "turns": []}
     out["insp"] = []
     for k, sid in enumerate(chain):
         ins = _node(dynprompt, sid).get("inputs") or {}
-        srows = _rows_up(dynprompt, sid, lambda nid, k, sid=sid: (nid == sid and k in _SKIP_ON_SCENE) or inactive(nid, k), tidy)
+        mask = None if still else (edit_masks or {}).get(k)
+        skip = _SKIP_ON_SCENE
+        if mask:
+            skip += ("duration", "first_frame", "last_frame", "fit") + (("audio",) if mask["sound"] else ())
+
+        def scene_value(ct, key, value):
+            out = tidy(ct, key, value)
+            return _edit_options(out, mask, k + 1) if mask and ct == SCENE_CLASS and key == "options" else out
+
+        srows = _rows_up(dynprompt, sid, lambda nid, key: (nid == sid and key in skip) or inactive(nid, key), scene_value)
         out["insp"].append(insp.get(k + 1, ""))
         out["scenes"].append(_digest(srows))
         out["scene_rows"].append(srows)
@@ -1491,6 +1568,8 @@ def _remember(run, rows, dsig=None):
     sc = (run.get("scenes") or [{}])[k] if k < len(run.get("scenes") or []) else {}
     own = dsig["scenes"][k] if dsig and k < len(dsig["scenes"]) else None
     _LAST[(str(run.get("shown_id")), k)] = {"prompt": run["prompt"], "content": run.get("content"),
+                                           "canvas": sc.get("canvas"), "edit_time": _edit_frames(sc.get("time")),
+                                           "edit_mask": _edit_mask(sc),
                                            "prev": run.get("prev_key"), "rows": rows, "seed": run.get("seed"),
                                            "prev_turn": int(run.get("prev_turn") or 0),
                                            "mute": run.get("mute"), "tunes": run.get("tunes"), "words_clip": run.get("words_clip"),
@@ -1641,10 +1720,10 @@ def _hollow_key(run, dynprompt, bridge_id, why=None):
         why.append("not exactly one Scene Collect on `run`")
         return None
     if not _only_the_collect_reads(dynprompt, bridge_id, cid, ids, why):
-        if _get_take(_take_key(run, _print_rows(dynprompt, cid, bridge_id, run.get("adapter"))), _disk(run)) is None:
+        if _get_take(_take_key(run, _run_rows(dynprompt, cid, bridge_id, run)), _disk(run)) is None:
             why.clear()                 # not in memory anyway: encoding was needed, nothing to say
         return None
-    return _take_key(run, _print_rows(dynprompt, cid, bridge_id, run.get("adapter")))
+    return _take_key(run, _run_rows(dynprompt, cid, bridge_id, run))
 
 
 def _to_make(run, sc_list, k, scenes, base_seed, wired, dynprompt, bridge_id):
@@ -1658,7 +1737,7 @@ def _to_make(run, sc_list, k, scenes, base_seed, wired, dynprompt, bridge_id):
     cid = _collect_of(dynprompt, bridge_id, ids) if ids else None
     if cid is None or not _only_the_collect_reads(dynprompt, bridge_id, cid, ids):
         return every
-    rows = _print_rows(dynprompt, cid, bridge_id, run.get("adapter"))
+    rows = _run_rows(dynprompt, cid, bridge_id, run)
     need_negative = _need_negative(dynprompt, bridge_id)
     out, prev = [k], _take_key(run, rows)
     for j in range(k + 1, len(sc_list)):
@@ -2020,7 +2099,7 @@ class Succy_Scene_Bridge:
                                                      "tooltip": "Sharp: ComfyUI's own previewer (TAESD if you have it), else Fast. Fast: the latent's colours, every frame of a video, always."}),
                 # D-627 (her 21/11): after a Scene Collect, MiniMax H3 only. Last in `required`: the workflows saved before keep their places
                 "pass_audio": (list(PASS_AUDIO), {"default": PASS_AUDIO[0],
-                                                  "tooltip": "After a Scene Collect (MiniMax H3): Re-sample audio = the sound is made again with the scene. Retain audio = the pass before's sound stays exactly as it is (use a low denoise: the mouth must stay where the sound is; a scene to make again = Re-sample). Not faster: the sound is a small part of the work. Either way a Latent relay or Last frame scene starts held on the scene before as made in THIS pass (clean joins)."}),
+                                                  "tooltip": "After a Scene Collect (MiniMax H3): Re-sample audio regenerates H3 sound. Retain audio holds the previous H3 sound. Both keep video_audio and Collect restores the Edit ♪ original (use a low denoise: the mouth must stay where the sound is; a scene to make again = Re-sample). Not faster: the sound is a small part of the work. Either way a Latent relay or Last frame scene starts held on the scene before as made in THIS pass (clean joins)."}),
             },
             "optional": {
                 # D-597 (rerun wiring, round 3): optional so a Bridge of a later pass can do without them (its face hides them: the
@@ -2031,7 +2110,8 @@ class Succy_Scene_Bridge:
                 "tunes": ("STRING", {"default": "{}", "tooltip": "Model-specific generation & relay switches (JSON, filtered by the model selected in Director). Leave '{}' for defaults."}),
                 # D-694: after a Scene Collect (MiniMax H3), last: the workflows saved before keep their places
                 "keep_img_refs": ("BOOLEAN", {"default": True, "tooltip": "After a Scene Collect (MiniMax H3): keep the pass before's image references in this pass. Off = they are dropped from the conditioning (this scene is made again)."}),
-                "keep_audio_refs": ("BOOLEAN", {"default": True, "tooltip": "After a Scene Collect (MiniMax H3): keep the pass before's audio references. Off = dropped. Retain audio drops them already."}),
+                "keep_audio_refs": ("BOOLEAN", {"default": True, "tooltip": "After a Scene Collect (MiniMax H3): keep standalone audio references. Retain audio drops them. Audio paired with video (video_audio) stays."}),
+                "edit_aspect": ("STRING", {"default": "auto", "tooltip": "Match Edit or an explicit manual film format."}),
                 "state": ("SUCCY_SCENE_STATE", {"tooltip": "The loop's own lap (the Collect writes it). Leave it unwired."}),
             },
             "hidden": {"unique_id": "UNIQUE_ID", "dynprompt": "DYNPROMPT"},
@@ -2050,7 +2130,7 @@ class Succy_Scene_Bridge:
 
     def bridge(self, run=None, model=None, clip=None, vae=None, width=768, height=512, frames=4, base_seed=0, memory="RAM",
                megapixels=0.0, scale_by=1.0, multiple_of=8, preview=True, preview_mode="Sharp", pass_audio=PASS_AUDIO[0],
-               audio_vae=None, state=None, unique_id=None, dynprompt=None, tunes="{}", keep_img_refs=True, keep_audio_refs=True):
+               audio_vae=None, state=None, unique_id=None, dynprompt=None, tunes="{}", keep_img_refs=True, keep_audio_refs=True, edit_aspect="auto"):
         scenes = run                    # D-596: the wire is `run` now; inside, what it carries is still the film's scenes
         width, height = film_size(width, height, megapixels, scale_by, multiple_of)
         if _is_run(scenes):             # one scene's run, from another Bridge: the loop's own wire, never the film's
@@ -2066,7 +2146,13 @@ class Succy_Scene_Bridge:
         if _still(ad):
             audio_vae, frames = None, 1
             width, height = (max(32, d // 32 * 32) for d in (width, height))
-        sc_list = ad.scenes(scenes)
+        if name in ("adapter_h3", "adapter_h3_image"):
+            budget = {"manual": {"w": max(32, width // 32 * 32), "h": max(32, height // 32 * 32)},
+                      "megapixels": megapixels, "scale_by": scale_by, "measured": True,
+                      "override": edit_aspect in ("custom", "preset")}
+            sc_list = ad.scenes(scenes, canvas=budget)
+        else:
+            sc_list = ad.scenes(scenes)
         if not sc_list:
             raise RuntimeError("Scene Bridge: no scenes. Wire the Director's `run` output.")
         missing = [nm for nm, v in (("clip", clip), ("vae", vae)) if v is None]
@@ -2078,6 +2164,13 @@ class Succy_Scene_Bridge:
         if not 0 <= k < len(sc_list):
             raise RuntimeError(f"Scene Bridge: scene {k + 1} asked, there are {len(sc_list)}.")
         scene = sc_list[k]
+        canvas = scene.get("canvas")
+        canvas_warn = ""
+        if canvas:
+            width, height = canvas["size"]["w"], canvas["size"]["h"]
+            canvas_warn = " · ".join(x["text"] for x in canvas["notes"])
+            if k == 0 and canvas_warn:
+                _say(canvas_warn.replace("→", "->").replace("×", "x"))
         if k == 0:
             _check_bridge(ad, model, vae, dynprompt, unique_id)
             if memory == "Disk" and not SD.ready():
@@ -2128,7 +2221,8 @@ class Succy_Scene_Bridge:
             run["hollow"] = key
             _TIMES[(str(run["shown_id"]), k)] = {"prepare_s": 0, "sample_s": 0, "not_encoded": True, "t_ready": time.time()}
             _talk(f"pass 1 · {k + 1}/{len(sc_list)} · scene in memory: not encoded ({ad.NAME}{join})")
-            _face(run["shown_id"], line=f"scene in memory: not encoded{join}{seed_txt}", tone="ok", **face)
+            _face(run["shown_id"], line=canvas_warn or f"scene in memory: not encoded{join}{seed_txt}",
+                  tone="warn" if canvas_warn else "ok", **face)
             return (run, model, None, None, None, seed)
 
         prev = _get_take(before, _disk(run)) if (scene["chained"] and k > 0) else None
@@ -2178,6 +2272,7 @@ class Succy_Scene_Bridge:
             from _succy_image import face_preview
             model, note = face_preview(model, run["shown_id"], PREVIEW_EVENT, label=f"scene {k + 1}/{len(sc_list)}",
                                        fps=ad.fps(), mode=preview_mode, since=run["t0"])
+        note = " · ".join(filter(None, (canvas_warn, note)))
         _face(run["shown_id"], line=f"encoded in {prep_s} s{join}{seed_txt}" + (f" · {note}" if note else ""),
               tone="warn" if note else "info", **face)
         # D-547: kept with the take by the Collect (RAM). Audit 02: a negative no sampler reads (cfg 1) is a copy of the positive
@@ -2237,6 +2332,7 @@ class Succy_Scene_Collect:
                 "back_audio": (list(BACK_AUDIO), {"default": "repeat", "tooltip": "Ping pong, sound not reversed: on the way back the sound plays again (repeat) or keeps quiet (mute)."}),
                 "tunes": ("STRING", {"default": "{}", "tooltip": "Model & film audio switches (JSON, filtered by the model selected in Director). Changing these re-glues audio without re-sampling scenes."}),
                 "finish": ("STRING", {"default": "{}", "tooltip": "Universal post-glue Finish settings (JSON): Color Lock (LAB), Cut De-stutter, Frame Rate (RIFE/Blend). All OFF by default; recalculates on ⟳ Refresh without re-sampling. Frame Rate X2..X4 is made after the film, for the face's player and its download only: the outputs keep the film's own fps."}),
+                "mute_audio": ("BOOLEAN", {"default": False, "tooltip": "Silence the whole film in the player, download and audio output. Takes and later passes keep their sound."}),
             },
             "hidden": {"unique_id": "UNIQUE_ID", "dynprompt": "DYNPROMPT", "prompt": "PROMPT", "extra_pnginfo": "EXTRA_PNGINFO"},
         }
@@ -2255,7 +2351,7 @@ class Succy_Scene_Collect:
         latent = _one(latent)
         if latent is not None or not _is_run(run):
             return []
-        if _keeps(run) and _get_take(_take_key(run, _print_rows(dynprompt, unique_id, run.get("bridge_id"), run.get("adapter"))), _disk(run)) is not None:
+        if _keeps(run) and _get_take(_take_key(run, _run_rows(dynprompt, unique_id, run.get("bridge_id"), run)), _disk(run)) is not None:
             return []
         _forget_film()                  # D-487: a scene is made again = the last film is old: it leaves the RAM BEFORE her sampler
         if run.get("hollow") or _neg_missing(run, dynprompt):   # the Bridge left this scene empty (or its negative) and its take
@@ -2265,11 +2361,11 @@ class Succy_Scene_Collect:
         return ["latent"]
 
     def collect(self, run=None, latent=None, unique_id=None, dynprompt=None, prompt=None, extra_pnginfo=None,
-                ping_pong=False, reverse=False, audio_reverse=True, back_audio="repeat", tunes="{}", finish="{}"):
+                ping_pong=False, reverse=False, audio_reverse=True, back_audio="repeat", tunes="{}", finish="{}", mute_audio=False):
         run = _one(run)
         raw_tunes = _one(tunes)
         raw_finish = _one(finish)
-        self._turn = turn_of(ping_pong, reverse, audio_reverse, back_audio)
+        self._turn = turn_of(ping_pong, reverse, audio_reverse, back_audio, mute_audio)
         self._finish = SF.parse_finish(raw_finish)
         unique_id, dynprompt, prompt, extra_pnginfo = _one(unique_id), _one(dynprompt), _one(prompt), _one(extra_pnginfo)
         self._image_read = image_read(prompt, display_id(dynprompt, unique_id))
@@ -2286,7 +2382,7 @@ class Succy_Scene_Collect:
         if _still(ad):
             self._image_read = True
         scene = run["scenes"][k]
-        rows = _print_rows(dynprompt, unique_id, run.get("bridge_id"), run.get("adapter"))
+        rows = _run_rows(dynprompt, unique_id, run.get("bridge_id"), run)
         key = _take_key(run, rows)
         if latent is not None and _neg_missing(run, dynprompt):   # an output node ran her sampler on that Bridge: never kept
             latent = None
@@ -2319,7 +2415,7 @@ class Succy_Scene_Collect:
         _hold(run, key)                                         # audit 06: kept for this Run's film, whatever the ceilings say
         if run.get("cond"):
             _keep_cond(key, run["cond"], disk=_disk(run))         # D-547: this scene's words, for a later pass (D-697: Disk too)
-        _remember(run, rows, director_print(dynprompt, run.get("bridge_id")))
+        _remember(run, rows, director_print(dynprompt, run.get("bridge_id"), {k: _edit_mask(scene)}))
         keys, made = run["keys"] + [key], run["made"] + [how]
         _talk(f"pass {_pass_no(run)} · {k + 1}/{n} · {how}")
         if k < n - 1:
@@ -2601,6 +2697,22 @@ def _after_a_collect(g, link):
     return False
 
 
+def _edit_frames(t):
+    if t and t.get("edit"):
+        return {k: t[k] for k in ("keep", "render")}
+
+
+def _preview_edit(node, n):
+    """Missing map = legacy query. An explicit unknown duration waits for the probe."""
+    seconds = (node.get("_succy_edit_seconds") or {}).get(str(n), False)
+    if seconds is False:
+        return None
+    if type(seconds) not in (int, float) or not 0 < seconds <= 16:
+        return {}
+    import h3_plan
+    return _edit_frames(h3_plan.edit_timing(seconds)[0]) or {}
+
+
 def _forecast_bridge(g, bid, depth=0):
     node = g.get_node(bid) or {}
     if node.get("class_type") != "Succy_Scene_Bridge":
@@ -2608,23 +2720,31 @@ def _forecast_bridge(g, bid, depth=0):
     ins = node.get("inputs") or {}
     ids = g.all_node_ids()
     cid = _collect_of(g, bid, ids)
-    ds = director_print(g, bid)
+    masks = {i: v.get("edit_mask") for (b, i), v in list(_LAST.items()) if b == str(bid)}
+    ds = director_print(g, bid, masks)
     if ds is None and _after_a_collect(g, ins.get("run")):    # D-597: a later pass, read off the pass before's own forecast
         return _forecast_later(g, bid, ins, ids, cid, depth)
     if cid is None or ds is None:
         return {"line": "wire the Director's `run` and one Scene Collect: then it says what the Run redoes", "tone": "mute",
                 "scenes": []}
-    rows = _print_rows(g, cid, bid)
+    if _run_family(g, bid) is None:     # D-752: the family shapes every scene and every take
+        return {"line": "the Director's model family comes from a wire: what the Run redoes is known only at the Run", "tone": "mute",
+                "scenes": []}
+    preview = node.get("_succy_edit_size")
+    rows = _print_rows(g, cid, bid, match=bool(preview) and ins.get("edit_aspect") not in ("custom", "preset"))
     memory, base = ins.get("memory", "RAM"), ins.get("base_seed", 0)
     keeps, disk = memory in ("RAM", "Disk"), memory == "Disk" and SD.ready()
     seen = any(k[0] == str(bid) for k in list(_LAST))         # this Bridge ran since ComfyUI started
     on_disk = SD.stats()["scenes"] if (disk and not seen) else 0
     wired = _seed_wired(g, bid)
+    # The browser attaches the preview only to forecast/memory queries, never to a queued prompt.
+    # A changed Edit can resize even an earlier New shot whose own Scene did not change.
     with_last = 0
     scenes, prev_key, prev_will, changed_before = [], None, None, None
     keys, base_prompts = [], []         # D-597: what a Bridge of the next pass keys on (its forecast reads them), never shown
     for k in range(len(ds["scenes"])):
         last = _LAST.get((str(bid), k))
+        timing = _preview_edit(node, k + 1)
         own = ds["seeds"][k]
         seed = "?" if (own == "wire" or (own is None and not isinstance(base, int))) else (own if own is not None else int(base) + k)
         key, will, why = None, "redo", ""
@@ -2637,7 +2757,18 @@ def _forecast_bridge(g, bid, depth=0):
         else:
             with_last += 1
             pk = prev_key if last.get("chained") else None
-            if last.get("common") != ds["common"]:
+            previous = last.get("canvas") or {}
+            if timing == {}:
+                will, why = "maybe", "Edit duration unavailable. Check the source at Run"
+            elif timing and timing != last.get("edit_time"):
+                why = "the Edit changed the scene length"
+            elif preview == []:
+                will, why = "maybe", "Match Edit: the film size will be measured at Run"
+            elif preview and preview != previous.get("size"):
+                why = "the Edit changed the film size"
+            elif previous and (preview is None or previous["match"] != (ins.get("edit_aspect") not in ("custom", "preset"))):
+                will, why = "maybe", "the Edit format changed: the Bridge will check the film size"
+            elif last.get("common") != ds["common"]:
                 will, why = "maybe", ("the Director, its engine or the cast changed (" +
                                       _what_changed(last.get("common_rows"), ds["common_rows"]) + "): the writer may write it again")
             elif last.get("own") != ds["scenes"][k]:
@@ -2666,7 +2797,7 @@ def _forecast_bridge(g, bid, depth=0):
         base_prompts.append(last["prompt"] if key is not None else None)
         if last is not None and last.get("own") != ds["scenes"][k] and changed_before is None:
             changed_before = k + 1
-        scenes.append({"n": k + 1, "will": will, "why": why})
+        scenes.append({"n": k + 1, "will": will, "why": why, **(timing or {})})
         prev_key, prev_will = key, will
     wills = [s["will"] for s in scenes]
     line = forecast_line(wills)
@@ -2771,7 +2902,7 @@ def _forecast_later(g, bid, ins, ids, cid, depth=0):
                 will = "memory" if _has_take(key, disk) else "redo"
                 why = "in memory" if will == "memory" else _why(run, rows)
         keys.append(key)
-        scenes.append({"n": k + 1, "will": will, "why": why})
+        scenes.append({"n": k + 1, "will": will, "why": why, **{x: sa[x] for x in ("keep", "render") if x in sa}})
     wills = [s["will"] for s in scenes]
     line = f"pass {p} · " + forecast_line(wills)
     if keeps and not with_last and all(w == "redo" for w in wills):
@@ -2819,10 +2950,18 @@ def _film_shape(g, cid):
                 return None
             if _image_graph(g, link[0]):
                 return len(ds["scenes"]), max(32, w // 32 * 32), max(32, h // 32 * 32)
+            preview = b.get("_succy_edit_size")
+            if preview == []:
+                return None
+            if isinstance(preview, dict) and all(type(preview.get(k)) is int and preview[k] > 0 for k in ("w", "h")):
+                w, h = preview["w"], preview["h"]
             frames = 0
-            for d, turn in zip(ds["durations"], ds["turns"]):
-                f = round(d * FILM_FPS)
-                frames += f + (f // int(turn) if turn else 0)
+            for i, (d, turn) in enumerate(zip(ds["durations"], ds["turns"]), 1):
+                timing = _preview_edit(b, i)
+                if timing == {}:
+                    return None
+                f = timing["keep"] if timing else round(d * FILM_FPS)
+                frames += f + ((f + turn - 2) // turn if turn else 0)
             return frames, w, h
         up = bi.get("run")
         while is_link(up) and (g.get_node(up[0]) or {}).get("class_type") == INSPECTOR_CLASS:

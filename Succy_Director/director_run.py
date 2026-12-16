@@ -35,7 +35,7 @@ EVENT_WORKING = "succy-llm-working"           # -> the Succy LLM's face (engine 
 EVENT_ROW = "succy-director-row"              # -> the Director's face: one scene's row while it is written
 EVENT_SCENE = "succy-scene-enhance"           # -> the Scene's face: its ✨ rows, written by the Director (D-496 A)
 EVENT_TRACK = "succy-track-enhance"           # -> the Audio Track's face: its ✨ rows per cut, written by the Director
-SCENE_ASK = {"pics": ("image",), "audio": ("sound",)}
+SCENE_ASK = S.BLOCK_KINDS                     # D-746: the pictures' block reads the References' clips too
 STEP = re.compile(r"^scene (\d+): (\w+)")
 
 
@@ -93,8 +93,17 @@ def _cast_items(cast_wire):
             c["voices"] = [flat.get(x, _flat(x)) for x in c.get("voices") or []]
             c["voice"] = flat.get(c["voice"], _flat(c["voice"])) if c.get("voice") else None
             c["clip"] = flat.get(c["clip"], _flat(c["clip"])) if c.get("clip") else None
+            c["clips"] = [flat.get(x, _flat(x)) for x in c.get("clips") or []]
             c["look_note"] = c.get("look") or ""
         out.append(c)
+    by_id = {c["id"]: c for c in out}
+    for owner in filter(DP.video_subject, out):
+        clip = by_id.get(owner.get("clip"))
+        if clip:
+            clip["video_alias"] = "@" + owner["name"]
+            clip.setdefault("has_sound", True)
+            if owner.get("look") or owner.get("description"):
+                clip["seen"] = owner.get("look") or owner["description"]
     return _split_send(out)
 
 
@@ -157,7 +166,38 @@ def _fx_hit(p, sc, ref, tag, mine):
     return {}
 
 
-def build_project(cast_wire, scenes, settings=None, slots=None):
+def _cast_videos(who, rows, off, by_id):
+    """D-756. Membership and tile exclusions can be inherited. Role, sound and intent belong to this Scene."""
+    overrides = {r["name"].lower(): r for r in rows}
+    uses, media = [], {}
+    for pid in who:
+        p = by_id[pid]
+        if not DP.video_subject(p):
+            continue
+        mid = p.get("clip")
+        if mid in off or mid not in by_id:
+            continue
+        m = by_id[mid]
+        row = overrides.get(p["name"].lower(), {})
+        role = row.get("clip_role") or p.get("clip_role") or "reference"
+        uses.append({"media_id": mid, "origin": "cast", "role": role, "send": m.get("send") is not False,
+                     "sound": row.get("sound", m.get("sound", True)), "intent": row.get("intent", "")})
+        media[mid] = {**m, "video_s": m.get("dur_s"), "tag": m["video_alias"]}
+    return uses, media
+
+
+def _video_slot(use):
+    slot = {"ref": use["media_id"], "sound": use["sound"]}
+    if use["origin"] == "cast":
+        slot["origin"] = "cast"
+    if use["role"] == "edit":
+        slot["clip_role"] = "edit"
+    elif use["intent"]:
+        slot["intent"] = use["intent"]
+    return slot
+
+
+def build_project(cast_wire, scenes, settings=None, slots=None, *, preflight_only=None):
     """-> (project, notes per scene {n: [note]}). Everything the scene does not plug is inherited from the scene before
     (who, references); first / last frames stay with their scene; the soundtrack flows on (h3_plan.BASE_FIELDS)."""
     slots = slots or {"image": 9, "video": 3, "audio": 3}
@@ -168,8 +208,10 @@ def build_project(cast_wire, scenes, settings=None, slots=None):
             p["size"][k] = int(settings["size"][k])
     p["defaults"] = {k: v for k, v in (settings or {}).items() if k not in ("size",)}
     p["cast"] = _cast_items(cast_wire)
+    cast_ids = {c["id"]: c for c in p["cast"]}
     people = [c for c in p["cast"] if c.get("kind") == "person"]
     by_name = {c["name"].lower(): c for c in people}
+    previous_join = {}
     notes, who_prev, track_prev = {}, [], None                     # D-424: scene 1 with no @Name = nobody
     track_stays = False                                            # D-565: the scene before's track was a sound of ITS scene
     by_tag = {str(c.get("tag") or "").lstrip("@").lower(): c["id"] for c in p["cast"] if c.get("tag")}
@@ -181,21 +223,35 @@ def build_project(cast_wire, scenes, settings=None, slots=None):
         DP.set_own(seg, "label", f"scene {n}")
         DP.set_own(seg, "prompt_source", sc["source"])
         DP.set_own(seg, "prompt", sc["story"])
-        if not still:
-            DP.set_own(seg, "duration", float(sc["duration"]))
-        DP.set_own(seg, "attach", sc["attach"])
         who, off = [], set()
         own = sc.get("cast") or []
+        # An audio alias points to the same Video. Real Subject names take precedence.
+        said = []
+        for name in sc["who"]:
+            low = name.lower()
+            if low not in by_name and low.endswith("_audio") and DP.video_subject(by_name.get(low[:-6])):
+                name = name[:-6]
+            elif low not in by_name and re.fullmatch(r"ref_clip_\d+_audio", low):
+                continue
+            said.append(name)
         if own or sc.get("cast_nobody"):
             cast_prev, cast_from = own, n
         if cast_prev is not None:
             # D-485 (her CAST): who is in it = the rows, in their order; what she switched off goes neither to H3 nor to the writer.
             # An empty CAST = the scene before's (inherited, grey on the face); a story @Name outside it stops the Run
-            who, off, more = cast_who(cast_prev, sc["who"], by_name, by_tag, people, inherited=0 if cast_from == n else cast_from)
+            rows = list(cast_prev)
+            if rows and not still:
+                # A story can call a video alongside an explicit or inherited actor CAST.
+                picked = {r["name"].lower() for r in rows}
+                for name in said:
+                    if name.lower() not in picked and DP.video_subject(by_name.get(name.lower())):
+                        rows.append({"name": name})
+                        picked.add(name.lower())
+            who, off, more = cast_who(rows, said, by_name, by_tag, people, inherited=0 if cast_from == n else cast_from)
             mine.extend(more)
             sc_who = []
         else:
-            sc_who = sc["who"]
+            sc_who = said
         for w in sc_who:                                           # D-424: the story's @Names (only Characters of the Cast)
             it = by_name.get(w.lower())
             if it is None and FILE_TAG.match(w) and FILE_TAG.match(w).group(1).lower() in by_name:
@@ -215,7 +271,27 @@ def build_project(cast_wire, scenes, settings=None, slots=None):
             if who and n > 1:
                 mine.append(L.note("cast", "info", "No @Name in the story: the same people as scene "
                                                    f"{n - 1} ({', '.join('@' + by_id_name(people, x) for x in who)})."))
-        if n > 1 and sc["attach"] in L.ATTACHED and who_prev:
+        if not still:
+            cast_refs = any(i not in off for person in people if person["id"] in who
+                            for i in person["images"] + person["voices"])
+            cast_videos, cast_media = _cast_videos(who, sc.get("cast_hold", []) + own, off, cast_ids)
+            sc, _ = S.resolve_scene(sc, n=n, context={"cast_refs": cast_refs, "contract": {"slots": slots},
+                                                      "cast_videos": cast_videos, "cast_media": cast_media,
+                                                      "model": p["defaults"].get("model"), **previous_join})
+            pf = sc["preflight"]
+            eff = pf["effective"]
+            previous_join = S.previous_join(sc)
+            mine.extend(x for x in pf["notes"] if x["level"] == "block")
+            # R39/R40 mask the original Duration. Timing comes from edit_timing in the plan.
+            saved_duration = sc["requested"].get("duration") if eff["edit_id"] else None
+            DP.set_own(seg, "duration", float(saved_duration or eff["duration"]))
+            # Retain overflow conflicts for consumers of an already materialized project, outside the recipe.
+            videos = S.video_uses(sc["media"], n) + cast_videos
+            overflow = [v for v in videos if v["send"]][slots["video"]:]
+            if overflow and any(v["send"] and v["role"] == "edit" for v in videos):
+                seg["video_overflow"] = overflow
+        DP.set_own(seg, "attach", sc["attach"] if still else sc["requested"].get("attach") or S.ATTACHES[0])
+        if not still and eff["chained"] and who_prev:
             # D-591 (her latent relay of 19/11: scene 2 said "@Succubus ... @huudis", <Picture 1> went from huudis to Succubus and H3
             # swapped their faces): a scene that goes on from the frames before keeps who was there in the same order (their
             # <Picture N> and <Subject N> stay); a newcomer comes after; one who left leaves no hole (the slots are positional)
@@ -224,6 +300,9 @@ def build_project(cast_wire, scenes, settings=None, slots=None):
             # Selection comes from the Scene, picture order from the Cast Stack.
             who = [person["id"] for person in people if person["id"] in who]
         who_prev = who
+        if preflight_only is not None:
+            preflight_only.append(sc)
+            continue
         seg["who"] = who
         if cast_prev == []:
             seg["cast_nobody"] = True                               # emptied on purpose: the writer is told who is not here
@@ -243,25 +322,48 @@ def build_project(cast_wire, scenes, settings=None, slots=None):
             elif c.get("images_off") or c.get("voices_off"):
                 mine.append(L.note("send", "info", f"@{c['name']}: {len(c.get('images_off') or []) + len(c.get('voices_off') or [])} row(s) LLM only — "
                                                    "described to the writer, not sent to the sampler."))
-        mine_refs = {"image": [], "clip": [], "sound": []}
-        voice, first, last, track = None, None, None, None
-        sing = any(m.get("sing") for m in sc["media"])                  # Sync: only its track reaches H3
+        items = S.all_media(sc) if not still and not eff["anchored"] else sc["media"]
+        # R45: the Edit source's ♪ owns the sound. The project keeps every other sound as she set it (the plan mutes them), so the
+        # allocation is the one she gets back without the ♪, and its notes wait with it.
+        edit_sound = not still and eff["edit_sound"]
+        heard_notes = [] if edit_sound else mine
+        # Sync: only its track reaches H3
+        sing = not still and (eff["sync"] or edit_sound and any(m.get("sing") and m.get("send") is not False for m in items))
         unsent = []
+        mine_refs = {"image": [], "clip": [], "sound": []}
+        if not still:
+            # Keep existing local slot numbers. Append active Cast videos in CAST order, once per use.
+            mine_refs["clip"] = [_video_slot(v) for v in videos if v["send"]]
+            for v in cast_videos:
+                m = cast_media[v["media_id"]]
+                if not v["send"]:
+                    read.append({"ref": m["id"], "role": m["video_alias"], "intent": v["intent"] if v["role"] == "reference" else ""})
+                elif sing and v["sound"] and m.get("has_sound"):
+                    unsent.append("the sound of " + m["video_alias"])
+        voice, first, last, track = None, None, None, None
         extra_fx = []                    # (Cast id, @tag) of the other copied effects (the first is the soundtrack)
-        for m in sc["media"]:
+        # Keep the original frame slots for R39 and for the Inspector. R10 uses the anchor in the Bridge.
+        for m in items:
             if sing and m["kind"] == "sound" and not m.get("sing"):
                 unsent.append(m.get("tag") or m["port"])
                 continue
             if sing and m["role"] == "reference + sound":
                 unsent.append(f"the sound of {m.get('tag') or m['port']}")
-                m = {**m, "role": "reference"}
-            mid = _flat(f"scene{n}_{m['port']}_{m['k']}")
+                # Keep the requested ♪ in the slot. The plan mutes it only while Sync is active.
+            mid = S.media_id(n, m)
             item = {"id": mid, "name": f"scene{n}_{m['port']}" + (f"_{m['k']}" if m["k"] > 1 else ""), "kind": m["kind"],
                     "file": m["file"], "hash": m["hash"]}
-            for f in ("dur_s", "row_s"):
+            fields = ("dur_s", "row_s", "in_s", "out_s", "video_s", "frames", "fps")
+            if still or m.get("image_role") != "edit":
+                fields += ("w", "h")
+            for f in fields:
                 if m.get(f) is not None:
                     item[f] = m[f]
-            if m["role"] == "reference + sound":
+            # her ♪ (the role) says whether she wants the clip's sound; has_sound says whether the file has one (probed). Not probed
+            # = her switch alone, as before. A clip with no audio stream never gets an <Audio N>
+            if m.get("has_sound") is not None:
+                item["has_sound"] = bool(m["has_sound"])
+            elif m["role"] == "reference + sound":
                 item["has_sound"] = True
             if m.get("tag") in (sc.get("fx_items") or ()):         # the scene's 2nd / 3rd effect (director_scene): H3 treats it like the first
                 item["fx"] = True
@@ -278,18 +380,24 @@ def build_project(cast_wire, scenes, settings=None, slots=None):
                     item["seen_for_writer"] = True                 # the writer reads it, the definition keeps her label alone
                 if m.get(f):
                     item[f] = m[f]
+            if still and m.get("image_role") == "edit" and m.get("send") is not False:
+                item["image_role"] = "edit"
             p["cast"].append(item)
             role = m["role"]
             if m.get("send") is False:
                 # D-466 (her switch): 📖 LLM only — the writer reads it in words (note / ✨), the sampler never gets it, no tag
-                read.append({"ref": mid, "role": role, **({"start": float(m.get("start") or 0.0)} if role == "soundtrack" else {})})
+                read.append({"ref": mid, "role": role,
+                             **({"intent": m["intent"]} if m.get("intent") and m.get("clip_role") != "edit" else {}),
+                             **({"start": float(m.get("start") or 0.0)} if role == "soundtrack" else {})})
                 mine.append(L.note("send", "info", f"{m.get('tag') or item['name']} ({role}): LLM only — described to the writer, "
                                                    "not sent to the sampler."))
                 continue
             if m.get("tag") in (sc.get("fx_items") or ()) and not m.get("inspired"):
                 extra_fx.append((mid, str(m["tag"]).lower()))
-            if role in ("reference", "reference + sound", "sound"):
-                mine_refs[m["kind"]].append({"ref": mid, "sound": True} if role == "reference + sound" else mid)
+            if m["kind"] == "clip" and role in ("reference", "reference + sound"):
+                continue  # already allocated from the same VideoUses as preflight
+            elif role in ("reference", "reference + sound", "sound"):
+                mine_refs[m["kind"]].append(mid)
             elif role == "first frame":
                 first = first or mid
             elif role == "last frame":
@@ -310,25 +418,24 @@ def build_project(cast_wire, scenes, settings=None, slots=None):
             if not known and not track.get("sing") and it.get("tag") and re.search(r"#[\w-]+\s*\[[^\]]*" + re.escape(it["tag"]) + r"(?![\w-])", str(sc.get("story") or ""), flags=re.I):
                 known = "your story: who makes it and when"
             # D-464: the same track on an attached scene, start 0 = it goes on where scene n-1 stopped (h3_plan counts the seconds)
-            goes_on = n > 1 and sc["attach"] != "New shot" and track["start"] <= 1e-6 and track_prev == it.get("hash")
+            goes_on = eff["chained"] and track["start"] <= 1e-6 and track_prev == it.get("hash")
             where = (f"it goes on where scene {n - 1} stopped" if goes_on else f"from {track['start']:.2f} s of the track")
             # D-466 (her rule: H3 uses a resource only if the prompt names it): the track goes to the sampler as <Audio N>
             heard = (f"The writer fits the scene to it ({known})." if known else
                      "Nobody described it (no note on its row, no ✨ from an 'engine (listen)' that hears): the writer only knows it "
                      "is there, and cannot time anything to it.")
             sent = "goes to the sampler as an <Audio N> the prompt names"
-            framed = (sc.get("mode") or "auto") == "auto" and any(m["role"] in ("first frame", "last frame") for m in sc["media"])
-            if not track.get("bg") and not track.get("sing") and (framed or sc.get("mode") == "First / Last"):
+            if not track.get("bg") and not track.get("sing") and eff["mode"] == "First / Last":
                 sent = "is held in the video's own sound where its file sounds (no <Audio N>)"
             if track.get("sing"):
                 known, heard = True, "Sync: the video follows what your prompt asks of it (lips, gestures, lights)."
-                sent = ("is locked into the video's own sound (no <Audio N>)" if any(m["role"] == "first frame" for m in sc["media"])
+                sent = ("is locked into the video's own sound (no <Audio N>)" if eff["first_frame"]
                         else "goes to the sampler as an <Audio N> and is locked into the video's sound")
-            mine.append(L.note("sound", "info" if known else "warn",
+            heard_notes.append(L.note("sound", "info" if known else "warn",
                                f"the Scene's audio {sent} ({where}, cut to the scene). " + heard))
         if sc.get("fit_cut"):
-            mine.append(L.note("R29", "warn", f"Fit: the audio is {sc['fit_cut']:.1f} s, the scene is cut at {sc['duration']:.2f} s."))
-        track_prev = next(c for c in p["cast"] if c["id"] == track["ref"]).get("hash") if track else track_prev
+            heard_notes.append(L.note("R29", "warn", f"Fit: the audio is {sc['fit_cut']:.1f} s, the scene is cut at {sc['duration']:.2f} s."))
+        track_prev = next(c for c in p["cast"] if c["id"] == track["ref"]).get("hash") if track and not edit_sound else None if edit_sound else track_prev
         # D-424: a scene's references are its own (nothing inherited); its people come with their whole kit
         pics, out = pick_pictures(who, p, mine_refs["image"], slots["image"], off)
         if still:
@@ -354,7 +461,7 @@ def build_project(cast_wire, scenes, settings=None, slots=None):
                 speakers = []
             read = [x for x in read if not x["role"].startswith("voice of ")]
             if unsent:
-                mine.append(L.note("sound", "warn", f"Sync: only its track is sent; left out: {', '.join(unsent)}."))
+                heard_notes.append(L.note("sound", "warn", f"Sync: only its track is sent; left out: {', '.join(unsent)}."))
         # D-605: the voices go in the order her story makes them heard (first to speak = <Audio 1> = S1, H3's guide 5.4);
         # the faces keep the CAST order (D-591). Who never speaks keeps the place the CAST gave.
         # every person of the scene is read (a line "@Bo dice a @Succubus" is Bo's even when Bo has no voice file), then the voiced
@@ -367,7 +474,7 @@ def build_project(cast_wire, scenes, settings=None, slots=None):
                  and not L.voice_named(sc.get("story") or "", by_id_name(people, s))]
         if quiet:
             speakers = [s for s in speakers if s not in quiet]
-            mine.append(L.note("sound", "warn", "silent in this scene, their voice is not sent: "
+            heard_notes.append(L.note("sound", "warn", "silent in this scene, their voice is not sent: "
                                                 + ", ".join("@" + by_id_name(people, s) for s in quiet)
                                                 + ". A #Name [..] (a line or a sound of theirs) keeps it."))
         speakers.sort(key=lambda s: (heard.index(by_id_name(people, s).lower()) if by_id_name(people, s).lower() in heard
@@ -377,24 +484,15 @@ def build_project(cast_wire, scenes, settings=None, slots=None):
             others = [next(c for c in people if c["id"] == s)["voice"] for s in speakers[1:]]
         else:
             others = [next(c for c in people if c["id"] == s)["voice"] for s in speakers]
-        requested_mode = sc.get("mode") or "auto"
         if sing:
-            # Sync: the track is locked into the video's sound. With a First frame: First / Last (fl2va, no reference sound);
-            # without one: Reference (ref2va), the track also has its <Audio N>
-            sung_mode = "First / Last" if first else "Reference"
-            if requested_mode not in ("auto", sung_mode):
-                mine.append(L.note("sound", "warn", f"Sync uses {sung_mode} here: \"{requested_mode}\" is not used."))
-            requested_mode = sung_mode
-            if not first:
-                if last:
-                    mine.append(L.note("sound", "warn", "Sync without a First frame: the Last frame alone is left out."))
-                last = None
-            elif pics or mine_refs["clip"]:
+            if sc.get("mode") not in (None, "auto", eff["mode"]):
+                heard_notes.append(L.note("sound", "warn", f'Sync uses {eff["mode"]} here: "{sc["mode"]}" is not used.'))
+            if not eff["first_frame"] and last and not eff["edit_id"]:
+                mine.append(L.note("sound", "warn", "Sync without a First frame: the Last frame alone is left out."))
+            elif eff["first_frame"] and (pics or mine_refs["clip"]):
                 mine.append(L.note("sound", "info", "Sync with a First frame: only the First / Last frames reach H3, the other "
                                                     "pictures and clips are not sent."))
-        # a BG "over" (mix) is laid by the Collect: H3 never gets it, so it takes none of H3's sound places
-        track_slot = bool(track and not track.get("mix") and (requested_mode == "Reference" or
-                                                              (requested_mode == "auto" and not (first or last))))
+        track_slot = bool(track and not track.get("mix") and eff["mode"] == "Reference")
         # the voices take H3's sound places first. A copied effect left without one is still locked in its window (h3_plan);
         # not beside a Sync track, where nothing is windowed
         held = set() if sing else {mid for mid, _tag in extra_fx}
@@ -409,7 +507,7 @@ def build_project(cast_wire, scenes, settings=None, slots=None):
         mine_refs["sound"] = [v for v in mine_refs["sound"] if v not in spare]
         for mid in unplaced:
             tag = next(c for c in p["cast"] if c["id"] == mid).get("tag") or mid
-            mine.append(L.note("slots", "warn", f"{tag}: no <Audio N> for it (H3 has {slots['audio']} sound places, voices first). "
+            heard_notes.append(L.note("slots", "warn", f"{tag}: no <Audio N> for it (H3 has {slots['audio']} sound places, voices first). "
                                                 "It is still in the video, held in its window."))
         if len(mine_refs["sound"]) + len(others) > cap_audio:
             # Too many voices for H3's sockets: the ones of people with a quoted line in the story go first, the quiet ones
@@ -422,7 +520,7 @@ def build_project(cast_wire, scenes, settings=None, slots=None):
         sounds = mine_refs["sound"] + others
         if len(sounds) > cap_audio and not sing:   # over: the voices keep their places, the order stays
             keep = (others + [v for v in mine_refs["sound"]])[:max(0, cap_audio)]
-            mine.append(L.note("slots", "warn", f"{len(sounds)} selected sounds for {max(0, cap_audio)} available slot(s): "
+            heard_notes.append(L.note("slots", "warn", f"{len(sounds)} selected sounds for {max(0, cap_audio)} available slot(s): "
                                                 f"{len(sounds) - len(keep)} left out (switch some off to choose which)."))
             sounds = [v for v in sounds if v in keep]
         for kind, vals, cap, pre in (("image", pics, len(pics), "pic"), ("video", mine_refs["clip"], slots["video"], "vid"),
@@ -441,9 +539,10 @@ def build_project(cast_wire, scenes, settings=None, slots=None):
             # D-570: a sound named in this scene's own `#..[..]` is an EFFECT of the scene (FX): the writer may not turn it into "reference"
             tag_now = str(next(c for c in p["cast"] if c["id"] == track["ref"]).get("tag") or "").lower()
             fx = bool(track.get("fx")) or (not track.get("bg") and bool(tag_now) and tag_now in L.hash_tags(sc.get("story") or ""))
-            hit = _fx_hit(p, sc, track["ref"], tag_now, mine) if fx else {}
+            hit = _fx_hit(p, sc, track["ref"], tag_now, heard_notes) if fx else {}
             DP.set_own(seg, "soundtrack", {**track, "send": True, **({"fx": True} if fx else {}), **hit})
-        elif sc.get("track_skip") or any(x["role"] == "soundtrack" for x in read):
+        elif not eff["allow_flow"] or sc.get("track_skip") or any(x["role"] == "soundtrack" for x in read):
+            track_prev = None
             DP.set_own(seg, "soundtrack", None)                   # D-466: her track switched off = no track flows in from before
         elif track_stays:
             DP.set_own(seg, "soundtrack", None)                   # D-565: a sound used in #..[..] of the scene before stays there
@@ -456,18 +555,10 @@ def build_project(cast_wire, scenes, settings=None, slots=None):
         if read:
             seg["read"] = read
         if extra_fx:
-            seg["fx_more"] = [{"ref": mid, **_fx_hit(p, sc, mid, tag, mine)} for mid, tag in extra_fx]
+            seg["fx_more"] = [{"ref": mid, **_fx_hit(p, sc, mid, tag, heard_notes)} for mid, tag in extra_fx]
         if sc.get("ping_pong"):
             seg["ping_pong"] = int(sc["ping_pong"]) if isinstance(sc["ping_pong"], int) else 1
-        mode = requested_mode if sing else sc.get("mode") or "auto"
-        if mode == "auto":
-            if first or last:
-                mode = "First / Last"
-            elif pics or mine_refs["clip"] or sounds or voice or track:      # D-466: a track is named only in Reference
-                mode = "Reference"
-            else:
-                mode = "Text only"
-        DP.set_own(seg, "mode", mode)
+        DP.set_own(seg, "mode", pf["field_mode"])
     return p, notes
 
 
@@ -492,7 +583,7 @@ def cast_who(rows, said, by_name, by_tag, people, inherited=0):
         if mine and imgs and not on:
             notes.append(L.note("cast", "warn", f"CAST: every photo of @{it['name']} is switched off: right if @{it['name']} is only "
                                                 "heard (off-screen); if seen, the video model invents the face."))
-        elif mine:
+        elif mine and not DP.video_subject(it):
             notes.append(L.note("cast", "info", f"CAST: @{it['name']} {len(on)} of {len(imgs)} photo(s) for the sampler"
                                                 + ("" if voice or not it.get("voice") else ", no voice") + " (the rest switched off)."))
     names = {r["name"].lower() for r in rows}
@@ -585,8 +676,118 @@ def enhance_scene_looks(cast_now, scenes, engine, server, cache, *, slots=None, 
     return rows
 
 
+def _tunes_of(tunes):
+    """The Director's Tunes (a dict, or its JSON) -> a dict ({} when none or unreadable)."""
+    if isinstance(tunes, dict):
+        return dict(tunes)
+    if isinstance(tunes, str) and tunes.strip():
+        try:
+            parsed = json.loads(tunes)
+            return parsed if isinstance(parsed, dict) else {}
+        except Exception:
+            return {}
+    return {}
+
+
+def clip_windows(cast_now, scenes, prof_mod, settings=None, slots=None, read=None, log=None, flags=None):
+    """D-746: {(scene index, port): seconds} — how much of each clip the ✨ of the Scene's pictures asks about, the seconds
+    the video model reads of it (the profile's clip_window on a plan made beforehand: the scene's real render, its 17k + 5 cut).
+    flags = the project's switches that change a render (relay_finish), as the Run sets them.
+    {} when no scene asks a clip (nothing planned twice), or the profile has no window (then the whole clip)."""
+    want = [(i, m) for i, sc in enumerate(scenes) if "pics" in (sc.get("enhance") or {})
+            for m in sc.get("media") or [] if m.get("kind") == "clip"]
+    win = getattr(prof_mod, "clip_window", None)
+    subjects = [p for p in cast_now if DP.video_subject(p) and (p.get("enhance") or {}).get("images", {}).get("on")]
+    if not (want or subjects) or win is None:
+        return {}
+    import director_media as M
+    rd = read or _read
+    try:
+        project, _n = build_project({"cast": cast_now}, scenes, settings, slots=slots)
+        project.update(flags or {})
+        planned = {s["n"]: s for s in prof_mod.scenes(project, {"exists": lambda _f: True})}
+    except Exception as e:                                # the Run says it again later, where it belongs
+        (log or (lambda *_: None))(f"✨ clips: no plan yet ({e}): the whole clip is described")
+        return {}
+    out = {}
+    if subjects:
+        by_id, _ = DP.cast_index(project)
+        for p in subjects:
+            mid = by_id[p["id"]].get("clip")
+            lengths = out[("cast", p["id"])] = {}
+            if not mid:
+                continue
+            length = by_id[mid].get("dur_s")
+            for n, segment in planned.items():
+                ref = next((r for r in segment["refs"] if r.get("ref") == mid), None)
+                if ref:
+                    lengths[n] = win(segment, length, edit=ref.get("clip_role") == "edit")
+                elif any(x["ref"] == mid for x in project["segments"][n - 1].get("read", [])):
+                    lengths[n] = length
+    for i, m in want:
+        if i + 1 not in planned:
+            continue
+        path = rd(m.get("file"))
+        length = M.clip_seconds(path) if path else None
+        edit = m.get("clip_role") == "edit" and m.get("send") is not False
+        out[(i, m["port"])] = win(planned[i + 1], length, **({"edit": True} if edit else {}))
+    return out
+
+
+PREFLIGHT_STOPS = ("R12", "R15", "R23", "R24", "R38", "R40", "R41", "R47")
+
+
+def _edit_stop(scenes):
+    """Check all candidates before slot allocation or any LLM. No provisional plan or file I/O needed."""
+    bad = [f"scene {n}: {x['rule']} {x['text']}" for n, sc in enumerate(scenes, 1)
+           for x in sc["preflight"]["notes"] if x["level"] == "block" and x["rule"] in PREFLIGHT_STOPS]
+    if bad:
+        raise DirectorError("Stopped before any LLM: " + " | ".join(bad))
+
+
+def _used_cast(project, scenes):
+    """D-764: select cards for ✨ without changing the project's Cast, slots or take keys."""
+    people = [p for p in project["cast"] if p["kind"] == "person"]
+    owners = {p["id"]: p["name"].lower() for p in people}
+    names = set(owners.values())
+    for p in people:
+        name = p["name"].lower()
+        for key in ("images", "images_off", "voices", "voices_off", "clips"):
+            for mid in p.get(key) or []:
+                owners[mid] = name
+        for mid in (p.get("voice"), p.get("clip")):
+            if mid:
+                owners[mid] = name
+    tags = {c["tag"].lstrip("@").lower(): owners[c["id"]] for c in project["cast"]
+            if c.get("tag") and c["id"] in owners}
+    used = set()
+    for n, (sc, seg) in enumerate(zip(scenes, project["segments"]), 1):
+        used.update(owners[pid] for pid in seg["who"])
+        if seg.get("cast_nobody"):
+            continue
+        for m in sc.get("media") or []:
+            if m.get("who") and m["who"].lower() in names:
+                owners[S.media_id(n, m)] = m["who"].lower()
+        refs = [field["value"] for key, field in seg["fields"].items()
+                if key.startswith(("pic", "vid", "snd")) or key in ("voice", "first_frame", "last_frame", "soundtrack")]
+        for value in refs + seg.get("read", []) + seg.get("fx_more", []):
+            ref = DP.ref_of(value)
+            if ref and ref[0] in owners:
+                used.add(owners[ref[0]])
+        # A file tag can name its owner without a separate @Name. #Name is not in Scene.mentions.
+        for name in sc["who"]:
+            if name.lower() not in names and name.lower() in tags:
+                used.add(tags[name.lower()])
+        hashes = re.findall(r"(?<![\w#])#([\w-]+)", sc["story"].lower())
+        used.update(name for name in hashes if name in names and name != L.SCENE_HASH and not L.PLACE_HANDLE.match(name))
+    # Legacy unnamed films asked for the whole stack. An explicitly cleared CAST stays empty.
+    if not used and not any(sc.get("cast") or sc.get("cast_nobody") or sc["who"] for sc in scenes):
+        return names
+    return used
+
+
 def enhance_all(cast_now, scenes, writer, eyes, ears, *, cache, server_of, notify, log, writer_srv=None, slots=None, settings=None,
-                track=None, read=None, audio=True):
+                track=None, read=None, audio=True, windows=None):
     """D-496 A (her answers 1-3): EVERY ✨ of the film, asked by the Director — the Characters' looks, the Scenes' pictures and
     audio — grouped by engine: first all the hearing, then all the seeing; one model loaded once, and sent home (unload, as its
     Succy LLM says) before the next one or the writer. An engine that only met its cache is never called, never unloaded.
@@ -596,11 +797,16 @@ def enhance_all(cast_now, scenes, writer, eyes, ears, *, cache, server_of, notif
     hear = _engine_for(ears, writer, "hears") if audio else None
     people = [c for c in cast_now if c.get("kind") == "person"]
     asks = [(i, b) for i, sc in enumerate(scenes) for b in (sc.get("enhance") or {}) if b in SCENE_ASK]
-    track_jobs = [("track", (i, m)) for i, sc in enumerate(scenes) if audio
+    muted = {i for i, sc in enumerate(scenes) if sc.get("preflight", {}).get("effective", {}).get("edit_sound")}
+    track_jobs = [("track", (i, m)) for i, sc in enumerate(scenes) if audio and i not in muted
                   for m in (sc.get("media") or []) if m.get("from_track") and m.get("track_enhance")]
-    cast_job = [("cast", None)] if people else []
+    used = None
+    if people and scenes:
+        project, _ = build_project({"cast": cast_now}, scenes, settings, slots)
+        used = _used_cast(project, scenes)
+    cast_job = [("cast", None)] if people and (used is None or used) else []
     pics = [("scene", x) for x in asks if x[1] == "pics"]
-    auds = [("scene", x) for x in asks if audio and x[1] == "audio"]
+    auds = [("scene", x) for x in asks if audio and x[0] not in muted and x[1] == "audio"]
     nobody = (cast_job + pics if see is None else []) + (auds + track_jobs if hear is None else [])
     plan = [(None, nobody)] if nobody else []           # nobody to ask: only the rows that say so
     for eng, jobs in ((hear, auds + track_jobs), (see, cast_job + pics)):
@@ -629,7 +835,7 @@ def enhance_all(cast_now, scenes, writer, eyes, ears, *, cache, server_of, notif
                 if not people:
                     continue
                 out, rows = C.enhance_cast({"cast": cast_now}, [eng] if eng else [], [srv(eng)] if eng else [], cache,
-                                           notify=lambda nid, pl: notify(C.EVENT, nid, pl), log=log,
+                                           notify=lambda nid, pl: notify(C.EVENT, nid, pl), log=log, windows=windows, only=used,
                                            role_map={"writer": None, "eyes": 0 if eng else None, "ears": None})
                 cast_now[:] = out["cast"]
                 scoped = (enhance_scene_looks(cast_now, scenes, eng, srv(eng) if eng else None, cache,
@@ -675,7 +881,8 @@ def enhance_all(cast_now, scenes, writer, eyes, ears, *, cache, server_of, notif
             try:
                 rows = S.enhance_media(sc["media"], eng, srv(eng) if eng else None, cache, kinds=SCENE_ASK[b],
                                        log=log, system=sc.get("system", ""),
-                                       scene_s=sc.get("duration"), folder=sc.get("folder"), still=not (slots or {}).get("time", True))
+                                       scene_s=sc.get("duration"), folder=sc.get("folder"), still=not (slots or {}).get("time", True),
+                                       windows={p: s for (j, p), s in (windows or {}).items() if j == i})
             except L.LLMError as err:
                 raise L.LLMError(f"scene {i + 1}: {err}")
             scene_rows.setdefault(i + 1, {})[b] = rows
@@ -838,14 +1045,15 @@ def _snap_track(cast_wire, scenes, track, prof_mod, prof_set):
         if abs(moved_f) >= 0.5 - 1e-9:
             notes.append((int(sl["scene_n"]), f"Cut {int(sl.get('index') or 0) + 1} (scene {sl['scene_n']}): {old_end:.3f} s -> "
                                               f"{new_end:.3f} s ({(new_end - old_end) * 1000:+.0f} ms / {int(round(moved_f)):+d} f, "
-                                              "frame grid of the model)"))
+                                              + ("the length of its Edit source)" if prof_mod.timing(sc).get("edit") else
+                                                 "frame grid of the model)")))
     return {**track, "slices": slices, "grid_origin_s": origin_s, "grid_fps": fps}, notes
 
 
 def direct(cast_wire, chain, engine, *, profile=None, settings=None, story="", system=L.SYSTEM_AUTO, system_text="",
            calls=L.CALLS[0], write_mode=L.WRITE[0], scene_n=0, retries=1, cache=None, keys=None, server=None,
            notify=None, node_id="", log=None, read=None, stop=None, unload_srv=None, kept=None, eyes=None, ears=None,
-           track=None, writer_switches=None, relay_finish=False, scene_movie=False, tunes=None, succy_protocol=False):
+           track=None, writer_switches=None, relay_finish=False, scene_movie=False, tunes=None, succy_protocol=None):
     """The whole Run (SPEC 5.1, D-423) -> {wire, prompts [text per scene], report}. engine = ONE SUCCY_LLM dict (the writer:
     text only, it never gets a file — the Characters already described theirs with their own engines). server = the writer
     ready to call (tests pass a fake; else director_llm.server_of). Before writing, the Characters' engines that are not the
@@ -868,8 +1076,16 @@ def direct(cast_wire, chain, engine, *, profile=None, settings=None, story="", s
     cast_now = C.cast_of(cast_wire)
     if not caps.get("audio", True):
         track = ears = None
+    match_edit_enabled = succy_protocol is not False
     if not caps.get("time", True):
         cast_now, scenes = prof_mod.project_inputs(cast_now, scenes)
+        for n, sc in enumerate(scenes, 1):
+            edits = [m for m in sc["media"] if m.get("image_role") == "edit" and m.get("send") is not False]
+            if len(edits) > 1:
+                raise DirectorError(f"Stopped before any LLM: scene {n}: R38 {len(edits)} pictures are Edit source. "
+                                    "Keep one picture and set the others to Reference.")
+            if edits:
+                sc["mode"] = "Reference"
         relay_finish = scene_movie = succy_protocol = False
         tunes = writer_switches = None
     grid_notes = []
@@ -883,6 +1099,15 @@ def direct(cast_wire, chain, engine, *, profile=None, settings=None, story="", s
     for n, text in (kept or {}).items():
         if 1 <= n <= len(scenes) and str(text or "").strip():
             scenes[n - 1] = {**scenes[n - 1], "source": "Text", "story": str(text).strip(), "kept": "director"}
+    if caps.get("time", True):
+        slots = _slots(prof_mod)
+        if any(DP.video_subject(c) for c in cast_now):
+            resolved = []
+            build_project({"cast": cast_now}, DP.copy_project(scenes), prof_set, slots, preflight_only=resolved)
+            scenes = resolved
+        else:
+            scenes, _ = S.normalize_chain(scenes, {"model": prof_set.get("model"), "contract": {"slots": slots} if slots else None})
+        _edit_stop(scenes)
     if not engine and any(s["source"] == "LLM" for s in scenes):
         raise DirectorError("Connect a Succy LLM on engine: the LLM scenes need it (or set them to Text).")
     srv = (L.server_of(engine, keys) if server is None else server) if engine else None
@@ -916,10 +1141,14 @@ def direct(cast_wire, chain, engine, *, profile=None, settings=None, story="", s
         srv.stop = stop
 
     # (2) D-496 A: every ✨ of the film here, by engine (ears, eyes), each sent home before the next and before the writer
+    tunes_dict = _tunes_of(tunes)
+    plan_flags = {"relay_finish": True} if (relay_finish or tunes_dict.get("relay_finish")) else {}   # they change a scene's render
+    windows = clip_windows(cast_now, scenes, prof_mod, prof_set, slots=_slots(prof_mod), read=read, log=log,
+                           flags=plan_flags)                                      # D-746: what H3 reads of each clip
     cast_now, char_rows, scene_rows, worked = enhance_all(cast_now, scenes, engine, eyes, ears, cache=cache,
                                                            server_of=unload_srv, notify=notify, log=log, writer_srv=srv,
                                                         slots=_slots(prof_mod), settings=prof_set, track=track, read=read,
-                                                        audio=caps.get("audio", True))
+                                                        audio=caps.get("audio", True), windows=windows)
     project, scene_notes = build_project({"cast": cast_now}, scenes, prof_set,
                                          slots=_slots(prof_mod))
     if isinstance(track, dict) and "grid_origin_s" in track:       # the plan must keep exactly the frames the cut was snapped to
@@ -933,22 +1162,11 @@ def direct(cast_wire, chain, engine, *, profile=None, settings=None, story="", s
     for n, text in grid_notes:
         scene_notes.setdefault(n, []).append(L.note("track", "warn", text))
         log(text)
-    tunes_dict = {}
-    if isinstance(tunes, dict):
-        tunes_dict = dict(tunes)
-    elif isinstance(tunes, str) and tunes.strip():
-        try:
-            parsed = json.loads(tunes)
-            if isinstance(parsed, dict):
-                tunes_dict = parsed
-        except Exception:
-            pass
     if tunes_dict:
         project["tunes"] = tunes_dict
     if scene_movie:
         project["scene_movie"] = True
-    if relay_finish or bool(tunes_dict.get("relay_finish")):
-        project["relay_finish"] = True
+    project.update(plan_flags)
     if succy_protocol:
         project["succy_protocol"] = True
     if writer_switches and system == L.structured.SYSTEM:
@@ -960,8 +1178,8 @@ def direct(cast_wire, chain, engine, *, profile=None, settings=None, story="", s
                       "start_scene", "original_audio", "source_hash", "slices", "grid_origin_s", "grid_fps")
             if k in track
         }
-    # Her call (17/11): the Scene's problems are warnings on its row, never a stopped Run. She looks, she decides.
-    scene_notes = {n: [{**x, "level": "warn"} if x["level"] == "block" else x for x in ns] for n, ns in scene_notes.items()}
+    # Ordinary Scene notes stay advisory. Structural preflight failures must remain blocks. She looks, she decides.
+    scene_notes = {n: [{**x, "level": "warn"} if x["level"] == "block" and x.get("rule") not in PREFLIGHT_STOPS else x for x in ns] for n, ns in scene_notes.items()}
 
     # (3)-(5) the scenes: the writer writes (words only, D-422 / D-423), the code checks, retry, unload (director_llm.write)
     total = len(scenes)
@@ -1004,7 +1222,7 @@ def direct(cast_wire, chain, engine, *, profile=None, settings=None, story="", s
                      "notes": [x for x in s.get("notes") or [] if x.get("rule") in
                                (("R37", "R29") if caps.get("time", True) else ("slots", "R17", "R19"))]
                               + (r or {}).get("notes", []) + scene_notes.get(s["n"], []),
-                     "mode": s["values"]["mode"], "chars": len(text)})
+                     "mode": s["mode"], "chars": len(text)})
     for s in plan:                                      # D-533: the order every reference goes to the sampler, one line per scene
         try:
             cast_by_id = {c.get("id"): c for c in proj.get("cast") or []}
@@ -1013,7 +1231,7 @@ def direct(cast_wire, chain, engine, *, profile=None, settings=None, story="", s
                 c = cast_by_id.get(it.get("ref")) or {}
                 who = c.get("name") or str(it.get("ref") or ("carry" if it.get("carry") else ""))
                 order.append(f"{it.get('tag')}={it.get('kind')}:{who}")
-            trace("SUCCY_REF_ORDER " + json.dumps({"n": s["n"], "mode": s["values"]["mode"], "refs": order}))
+            trace("SUCCY_REF_ORDER " + json.dumps({"n": s["n"], "mode": s["mode"], "refs": order}))
         except Exception as e:                          # a diagnostic never stops the Run
             trace(f"SUCCY_REF_ORDER {{\"n\": {s['n']}, \"err\": {json.dumps(str(e)[:200])}}}")
     dump = getattr(prof_mod, "audio_dump", None)        # D-520: what reaches the video model's audio sockets, measured
@@ -1026,6 +1244,9 @@ def direct(cast_wire, chain, engine, *, profile=None, settings=None, story="", s
     wire = {"version": VERSION, "project": proj, "profile": {"module": prof_mod.__name__, "settings": prof_set,
                                                             "name": getattr(prof_mod, "NAME", "")},
             "scenes": scenes, "prompts": prompts}
+    # D-757. A legacy workflow with no switch still follows its Edit.
+    if not match_edit_enabled and any((s.get("effective") or {}).get("edit_id") or s.get("edit_source") for s in plan):
+        wire["match_edit_enabled"] = False
     report = {"engines": ([{"model": engine.get("model") or "(first listed)", "kind": engine.get("kind"), "role": "writer",
                             "can": (engine.get("caps") or {}).get("kind", "?")}] if engine else []) + worked,
               "scene_enhance": {str(n): v for n, v in scene_rows.items()},

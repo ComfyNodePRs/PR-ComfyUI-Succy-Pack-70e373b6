@@ -27,6 +27,7 @@ import sys
 _H3 = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "Succy_H3")
 if _H3 not in sys.path:
     sys.path.insert(0, _H3)
+import director_media as M                              # noqa: E402
 import h3_plan                                          # noqa: E402  (the family's frame grid: how long a take can be)
 from director_project import NAME, canonical
 
@@ -70,12 +71,45 @@ OPTIONS = {"first_items": [], "last_items": [], "refs_items": [],
            "pics_text": "", "audio_text": "",
            "system": "",                     # D-437: the ✨ system ("" / ours = our question alone; else her .md)
            "cast": [],                       # D-485: the scene's CAST [{name, off: [Anna_img_2...]}] ([] = the scene before's)
-           "cast_hold": []}                  # Audit 07: the face's memory of the voice / clip offs of Subjects out of the CAST (never read here)
+           "cast_hold": []}                  # Audit 07: hidden tile switches and D-756 overrides for inherited/story Subjects
 
 QUESTIONS = {
     "image": "Describe this picture for a video model: who or what is in it, pose, framing, light, place. Only what is visible.",
     "voice": "Describe this audio for a video model: music, voice or sounds; mood, tempo, instruments, changes. Not the words.",
 }
+# D-746: the ✨ blocks of the Scene and the kinds of file each one reads (the Scene node, the Director, her own words): the
+# pictures' block reads the References' clips too, by their frames
+BLOCK_KINDS = {"pics": ("image", "clip"), "audio": ("sound",)}
+# A clip's frames follow its length (D-747): the cadence H3's text encoder sees a reference clip at — nodes_minimax_h3
+# ReferenceToVideo samples every FPS // 2 frames from frame 0 = 2 fps — plus the last frame H3 reads. Her cost stays hers: the
+# Succy LLM's frames_per_video x image_mp = the megapixels of ONE clip, shared by its frames; under CLIP_MIN_MP a frame, fewer
+# frames (spread, first and last kept), never smaller ones. The pictures are not touched.
+CLIP_SEE_FPS = 2.0
+CLIP_FRAMES, CLIP_MP = 4, 1.0     # the budget when the engine says none (the Succy LLM's defaults, D-435b)
+CLIP_MIN_MP = 0.25                # the least megapixels of one frame (about 512 x 512)
+CLIP_WORDS_PER_S, CLIP_WORDS_MIN = 40, 80    # a clip's word cap grows with the seconds H3 reads (D-747)
+
+
+def clip_words(used_s):
+    """D-747: at most this many words for a clip H3 reads for used_s seconds."""
+    return max(CLIP_WORDS_MIN, int(round(CLIP_WORDS_PER_S * float(used_s))))
+
+
+# D-429 (a principle, no example, no closed list): what the ✨ says of a clip it sees as frames with their moments
+CLIP_RULE = ("A video clip comes as frames taken through it, each with its moment in the clip as MM:SS.mmm from the clip's "
+             "first frame. Compare the frames with one another, the distant ones too: a slow change does not show between two "
+             "neighbours. This holds at every scale, from the whole framing to a face, and for everyone who is in view or comes "
+             "into it. Describe a clip as time that passes: every change in what is seen, each with its moment, saying "
+             "who or what changes, where it goes and what it has with it, and how the framing moves or changes, also with "
+             "its moment. Stillness is a finding: say, once, that something does not move or change only when the comparison "
+             "shows it, otherwise say nothing about it. A clip also has a state, said once: the light of the place "
+             "(where it comes from, its colour, how hard it is) and how it falls on the people and the things, and the "
+             "rendering of the image (colour, contrast, depth of field, grain); this state describes the image, never who is"
+             " in it. For a change of framing, say whether it is a hard cut or a continuous camera move when the frames show"
+             " it, otherwise say that it is uncertain. Describe only what is visible. Copy any text on screen word for word,"
+             " with when it appears and when it disappears. Never say who a person is, which work the clip comes from or "
+             "what it means. Describe each person by look and place in the frame, without a name. Whatever else the frames do "
+             "not show stays uncertain: say that it is uncertain, never fill it in.")
 _MENTION = re.compile(r"(?<![\w@<])@([A-Za-z_][\w-]*)")
 SCENE_TAG = re.compile(r"^(img_\d+|ref_clip_\d+|first_frame|last_frame|audio_\d+)$", re.I)   # D-424b: the scene's own files
 
@@ -131,7 +165,15 @@ def cast_rows(raw):
             continue
         seen.add(name.lower())
         off = [str(t).lstrip("@") for t in (r.get("off") or []) if isinstance(t, str) and _TAG_OK.match(str(t).lstrip("@"))]
-        out.append({"name": name, "off": sorted(set(off))})
+        row = {"name": name, "off": sorted(set(off))}
+        role = r.get("clip_role", r.get("role"))
+        if role in ("reference", "edit"):
+            row["clip_role"] = role
+        if isinstance(r.get("sound"), bool):
+            row["sound"] = r["sound"]
+        if isinstance(r.get("intent"), str) and r["intent"].strip():
+            row["intent"] = r["intent"].strip()
+        out.append(row)
     return out
 
 
@@ -182,12 +224,8 @@ def scene(story="", source="LLM", duration=5.0, attach=ATTACHES[0], opts=None, s
     o = options_of(opts)
     notes, items, audio = [], [], []
     duration = max(0.2, float(duration or 5.0))
-    is_chained = chained(prev_n, attach)
     for key, role, _kinds, _max in SPACES:
         got = list((spaces or {}).get(key) or [])
-        if key == "first" and is_chained and got:
-            notes.append(f"First frame: this scene starts from the last frame of scene {prev_n} ({attach}); yours is left out.")
-            continue
         if _max and len(got) > _max:
             got = got[:_max]
         for m in got:
@@ -203,11 +241,27 @@ def scene(story="", source="LLM", duration=5.0, attach=ATTACHES[0], opts=None, s
                 mode = "copy"
             if mode:
                 audio.append((it, bool(m.get("bg")), mode))
-            for f in ("dur_s", "row_s", "seen", "focus"):
+            for f in ("dur_s", "row_s", "seen", "focus", "has_sound"):
                 if m.get(f) not in (None, ""):
                     it[f] = m[f]
-            if mode == "sing":
-                it["sing"] = True
+            if key == "refs" and kind == "image" and m.get("image_role") == "edit" and m.get("send") is not False:
+                it["image_role"] = "edit"
+                it.update({f: m[f] for f in ("w", "h") if m.get(f) is not None})
+            if key == "refs" and kind == "clip":
+                if m.get("intent"):
+                    it["intent"] = str(m["intent"]).strip()
+                edit = m.get("clip_role") == "edit"
+                trim = {f: m[f] for f in ("in_s", "out_s") if edit and m.get(f) is not None}
+                meta = {f: m[f] for f in ("frames", "fps", "w", "h", "has_sound", "dur_s") if m.get(f) is not None}
+                if trim or ("frames" not in meta and "video_s" not in m):
+                    meta.update(M.video_metadata(m["file"], **trim))
+                it.update(meta)
+                if edit:
+                    it.update(clip_role="edit", **trim)
+                    length = m.get("video_s", meta.get("dur_s"))
+                    it["video_s"] = round(float(length), 6) if length is not None else None
+                elif "dur_s" not in it and m.get("video_s") is not None:
+                    it["dur_s"] = m["video_s"]
             if mode == "llm" if mode else m.get("send") is False:      # D-466: 📖 LLM only — described to the writer, never sent
                 it["send"] = False
             items.append(it)
@@ -216,8 +270,6 @@ def scene(story="", source="LLM", duration=5.0, attach=ATTACHES[0], opts=None, s
         w = m.group(1).rstrip("-")
         if SCENE_TAG.match(w) and "@" + w.lower() not in have:
             notes.append(f"@{w} is not in this scene's drawers.")
-    fitted, fit_cut = False, None
-    longest = h3_plan.longest_s(attach if is_chained else "New shot", H3_MAX_S)     # where Fit and [A] stop
     bgs = [i for i, bg, _mode in audio if bg]
     if len(bgs) > 1:
         notes.append(f"Audio: one BG per scene: {bgs[-1]['tag']} is the BG, {', '.join(i['tag'] for i in bgs[:-1])} are FX.")
@@ -227,6 +279,8 @@ def scene(story="", source="LLM", duration=5.0, attach=ATTACHES[0], opts=None, s
         track_mode = "reference"
     if track:
         track["role"] = "soundtrack"
+        if track_mode == "sing":
+            track["sing"] = True
     is_bg = bool(bgs)
     fx_items = [i["tag"] for i, _bg, mode in audio if i is not track and mode != "reference"]
     for i, _bg, mode in audio:
@@ -240,42 +294,18 @@ def scene(story="", source="LLM", duration=5.0, attach=ATTACHES[0], opts=None, s
         track["mix"] = track_mode == "over"
         if track_mode == "reference":                            # a BG reference: H3 makes its own sound after it, nothing is laid
             track["guide"] = True
-        length = track.get("dur_s", track.get("row_s"))             # Python's own measure, else the one the browser saved on the row
-        left = (length - o["start"]) if length is not None else None
-        if o["fit"] == FITS[1]:
-            if left is None:
-                notes.append("Fit: the audio's length is unknown: the duration stays as you set it.")
-            elif left < 0.2:
-                notes.append(f"Fit: start at {o['start']:.2f} s is past the end of the audio ({length:.2f} s).")
-            else:
-                fitted, duration = True, round(min(left, longest), 3)
-                if left > longest:
-                    fit_cut = round(left, 3)
-                    notes.append(f"R29: the audio is {left:.1f} s, H3 takes {H3_MAX_S:g} s at most: the scene is cut at {duration:.2f} s.")
-        elif left is not None and left + 0.05 < duration:
-            notes.append(f"The audio is {max(0.0, left):.2f} s from its start: the last {duration - max(0.0, left):.2f} s of the "
-                         f"scene are silent (or set Fit = scene = audio length).")
-    need = None if track and track.get("sing") else speech_need(story, fx=bool(track and track.get("fx")))   # Sync: the track times it
-    if o["speech_fit"] and not fitted and need and duration + 1e-6 < need:
-        notes.append(f"Duration {duration:.2f} s -> {need:.2f} s: its lines need it (~{SPEECH_WORDS_PER_S:g} words a second, "
-                     f"{'the effect, ' if track and track.get('fx') else ''}1 s of closed lips at the end). Shorter, H3 rushes "
-                     "the line or drops it ([A] next to Sec: off = your number as it is)."
-                     + (" That is H3's longest take and the lines want more: split the scene in two." if need + GRID_S > H3_MAX_S else ""))
-        duration = max(duration, min(need, round(longest, 3)))
-    elif duration < H3_MIN_S:
-        notes.append(f"{duration:.2f} s: H3 makes 4-15 s videos; shorter can come out rushed or silent.")
-    if (fitted or not o["speech_fit"]) and need and duration + 0.25 < need:     # D-590: [A] off / Fit = the number stands; said once
-        notes.append(f"Its lines want ~{need:.2f} s, the scene is {duration:.2f} s: they come out fast or get cut "
-                     + ("(Fit: the audio decides)." if fitted else "([A] next to Sec makes it long enough)."))
     sc = {"story": str(story or "").strip(), "source": source if source in SOURCES else SOURCES[0], "duration": duration,
           "attach": attach if attach in ATTACHES else ATTACHES[0], "who": mentions(story), "mode": o["mode"], "media": items,
-          "node_id": str(node_id or ""), "fit": o["fit"] if is_bg else FITS[0], "cast": cast_rows(o["cast"])}
+          "node_id": str(node_id or ""), "cast": cast_rows(o["cast"])}
+    sc["requested"] = {"duration": duration, "attach": sc["attach"], "mode": o["mode"], "fit": o["fit"],
+                       "start": o["start"], "speech_fit": o["speech_fit"]}
     if o["image_mode"]:
         sc["image_mode"] = o["image_mode"]
+    held = [r for r in cast_rows(o["cast_hold"]) if any(k in r for k in ("clip_role", "sound", "intent"))]
+    if held:
+        sc["cast_hold"] = held
     if cast_nobody(o["cast"]):
         sc["cast_nobody"] = True         # the Director: no one here, and no CAST taken from the scene before
-    if fit_cut:
-        sc["fit_cut"] = fit_cut          # the Director says it as R29
     if fx_items:                         # the other audios: FX of this scene (each its own tag in the story)
         sc["fx_items"] = fx_items
     if o["ping_pong"]:                   # D-601: read by the Bridge / Collect (the glue, the next scene's join), never by the writer
@@ -283,6 +313,104 @@ def scene(story="", source="LLM", duration=5.0, attach=ATTACHES[0], opts=None, s
     s = seed_of(seed)
     if s is not None:                    # D-470: the Bridge reads it; never the project (the writer's key does not see it)
         sc["seed"] = s
+    sc, more = resolve_scene(sc, n=prev_n + 1)
+    return sc, notes + more
+
+
+def media_id(n, item):
+    return f"scene{n}_{item['port']}_{item['k']}".replace(".", "_")
+
+
+def video_uses(items, n):
+    return [{"media_id": media_id(n, m), "origin": "scene", "role": m.get("clip_role", "reference"),
+             "sound": m["role"] == "reference + sound", "send": m.get("send") is not False, "intent": m.get("intent", "")}
+            for m in items if m["kind"] == "clip"]
+
+
+def all_media(sc):
+    """Inactive frames stay on the wire. Prefer a live row (including any manual description)."""
+    items = sc.get("media") or []
+    frames = {m["role"]: m for m in (sc.get("requested") or {}).get("frames", [])}
+    frames.update({m["role"]: m for m in items if m["role"] in ("first frame", "last frame")})
+    return [frames[r] for r in ("first frame", "last frame") if r in frames] + [m for m in items if m["role"] not in frames]
+
+
+def previous_join(sc):
+    pf = sc.get("preflight") or {}
+    return {"prev_time": pf.get("edit_time"), "prev_turn": sc.get("ping_pong"),
+            "prev_attach": (pf.get("effective") or {}).get("attach", sc.get("attach"))}
+
+
+def resolve_scene(sc, *, n, context=None):
+    """Re-evaluate from her original choices in the final position, including Track overlays on the copy."""
+    ctx = context or {}
+    items = all_media(sc)
+    frames = [m for m in items if m["role"] in ("first frame", "last frame")]
+    o = dict(sc.get("requested") or {k: sc.get(k) for k in ("duration", "attach", "mode", "fit", "speech_fit")})
+    o["frames"] = frames
+    notes = []
+    track = next((m for m in items if m["role"] == "soundtrack"), None)
+    cut = next((m for m in items if m.get("from_track")), None)
+    origin = ("exclusive" if cut.get("sing") else "shared") if cut else (
+        "local" if track else "skip" if sc.get("track_skip") else "none")
+    start = o.setdefault("start", (track or {}).get("start", 0))
+    bg = track if track and track.get("bg") and not cut else None
+    length = bg.get("dur_s", bg.get("row_s")) if bg else None
+    left = length - start if length is not None else None
+    need = speech_need(sc.get("story"), fx=bool(track and track.get("fx")))
+    media = {**ctx.get("cast_media", {}), **{media_id(n, m): m for m in items}}
+    other = any(m.get("send") is not False and m not in frames and m["kind"] != "clip" for m in items)
+    facts = {**o, "n": n, "has_prev": n > 1, "media": media, "videos": video_uses(items, n) + ctx.get("cast_videos", []),
+             "has_other_refs": other or ctx.get("cast_refs", bool(sc.get("cast") or sc.get("who"))),
+             "sync": bool(track and track.get("sing")), "track_origin": origin, "track_s": cut and cut.get("slice_s"),
+             "audio_left": left, "speech_need": need, "model": ctx.get("model"), "prev_time": ctx.get("prev_time"),
+             "prev_attach": ctx.get("prev_attach"), "prev_turn": ctx.get("prev_turn"),
+             **{m["role"].replace(" ", "_"): media_id(n, m) for m in frames if m.get("send") is not False}}
+    pf = h3_plan.preflight(facts, ctx.get("contract"))
+    eff = pf["effective"]
+    duration, attach = eff["duration"], eff["attach"]
+    edit = media.get(eff["edit_id"])
+    notes.extend(x["text"] for x in pf["notes"] if x["level"] == "block")
+    if eff["anchored"] and any(m["role"] == "first frame" for m in frames):
+        notes.append(f"First frame: this scene starts from the last frame of scene {n - 1} ({attach}); first_frame left out.")
+    active = [m for m in items if m not in frames or eff[m["role"].replace(" ", "_")] or m.get("send") is False]
+    sc = {**sc, "requested": o, "preflight": pf, "media": active, "duration": duration,
+          "fit": o.get("fit") if bg and not edit else FITS[0]}
+    sc.pop("fit_cut", None)
+    sc.pop("edit", None)
+    if edit:
+        why = next((x["text"].split(": ", 1)[-1] for x in pf["notes"] if x["rule"] == "R40"), None)
+        sc["edit"] = {"file": os.path.basename(edit["file"]), "tag": edit["tag"],
+                      **{k: edit[k] for k in ("w", "h") if k in edit}, **({"why": why} if why else {"keep_s": duration})}
+    fitted = False
+    if bg:
+        if sc["fit"] == FITS[1]:
+            if left is None:
+                notes.append("Fit: the audio's length is unknown: the duration stays as you set it.")
+            elif left < 0.2:
+                notes.append(f"Fit: start at {start:.2f} s is past the end of the audio ({length:.2f} s).")
+            else:
+                fitted = True
+                if left > h3_plan.longest_s(attach, H3_MAX_S):
+                    sc["fit_cut"] = round(left, 3)
+                    notes.append(f"R29: the audio is {left:.1f} s, H3 takes {H3_MAX_S:g} s at most: the scene is cut at {duration:.2f} s.")
+        elif left is not None and left + 0.05 < duration and not eff["edit_sound"]:
+            notes.append(f"The audio is {max(0.0, left):.2f} s from its start: the last {duration - max(0.0, left):.2f} s of the "
+                         f"scene are silent" + ("." if edit else " (or set Fit = scene = audio length)."))
+    if eff["sync"]:
+        need = None
+    original = o.get("duration") or 5.0
+    if o.get("speech_fit") and not fitted and not edit and not cut and need and original + 1e-6 < need:
+        notes.append(f"Duration {original:.2f} s -> {duration:.2f} s: its lines need it (~{SPEECH_WORDS_PER_S:g} words a second, "
+                     f"{'the effect, ' if track and track.get('fx') else ''}1 s of closed lips at the end). Shorter, H3 rushes "
+                     "the line or drops it ([A] next to Sec: off = your number as it is)."
+                     + (" That is H3's longest take and the lines want more: split the scene in two." if need + GRID_S > H3_MAX_S else ""))
+    elif duration < H3_MIN_S:
+        notes.append(f"{duration:.2f} s" + (f", as long as {edit['tag']}" if edit else "")
+                     + ": H3 makes 4-15 s videos; shorter can come out rushed or silent.")
+    if (fitted or edit or not o.get("speech_fit")) and need and duration + 0.25 < need:
+        notes.append(f"Its lines want ~{need:.2f} s, the scene is {duration:.2f} s: they come out fast or get cut "
+                     + ("(the Edit source decides)." if edit else "(Fit: the audio decides)." if fitted else "([A] next to Sec makes it long enough)."))
     return sc, notes
 
 
@@ -314,6 +442,70 @@ def _fx_question(it, own):
           "what you hear: if there is no music, no speech, no instrument in it, do not mention them. No times.")
     return q + (" Answer with plain text: no title, no preamble, no list, no markdown." if own else
                 " Answer with one or two plain sentences, at most 40 words: no title, no preamble, no list, no markdown.")
+
+
+def _mmss(s):
+    s = max(0.0, float(s))
+    return f"{int(s // 60):02d}:{s - 60 * int(s // 60):06.3f}"
+
+
+def clip_plan(used_s, frames_per_video=None, image_mp=None, fps=24.0):
+    """D-747: the frames a clip is shown by -> (moments in seconds from its first frame, megapixels of each frame; 0 = as it
+    is). At CLIP_SEE_FPS over the used_s seconds H3 reads, from frame 0, the last frame read included; the budget
+    frames_per_video x image_mp shared by them; under CLIP_MIN_MP each, fewer frames spread evenly (first and last kept)."""
+    n = max(1, int(round(float(used_s) * fps)))
+    step = max(1, int(round(fps / CLIP_SEE_FPS)))
+    idx = list(range(0, n, step))
+    if idx[-1] != n - 1:
+        idx.append(n - 1)
+    mp = (image_mp if image_mp is not None else CLIP_MP)
+    if not mp:                                            # image_mp 0 = pictures as they are: no budget to share
+        return [i / fps for i in idx], 0.0
+    budget = float(frames_per_video or CLIP_FRAMES) * float(mp)
+    most = max(1, int(budget / CLIP_MIN_MP + 1e-9))
+    if len(idx) > most:
+        idx = [(n - 1) // 2] if most == 1 else sorted({int(round(i * (n - 1) / (most - 1))) for i in range(most)})
+    return [i / fps for i in idx], round(budget / len(idx), 4)
+
+
+def clip_timeline(moments, used_s, own, first=1):
+    """Frame numbers refer to the outgoing pictures. Times start at the first frame of the trim."""
+    span = f"picture {first}" if len(moments) == 1 else f"pictures {first}-{first + len(moments) - 1}"
+    return (f"{span}, its frames at " + ", ".join(_mmss(t) for t in moments)
+            + f" of the clip (the {used_s:.2f} s of it the video model reads"
+            + ("" if own else f"; at most {clip_words(used_s)} words") + ")")
+
+
+def _clip_question(want, moments, used, own):
+    """D-746: the pictures' block with clips in it — every file by its @tag, the pictures numbered as they are sent (a clip
+    = its frames, each with its moment), her note when she wrote one (never needed), then the clip principle and the format."""
+    q = "Describe these files for a video model." + (" For a picture: who or what is in it, pose, framing, light, place; only "
+                                                      "what is visible." if any(it["kind"] != "clip" for it in want) else "")
+    entries, p = [], 0
+    for i, it in enumerate(want, 1):
+        tag = it.get("tag") or it["port"]
+        if it["kind"] == "clip":
+            ts = moments[it["port"]]
+            a, p = p + 1, p + len(ts)
+            e = f"{i}. {tag}, a video clip: " + clip_timeline(ts, used[it["port"]], own, a)
+        else:
+            p += 1
+            e = f"{i}. {tag}, picture {p}, the {it['role']} of the scene"
+        if it.get("note"):
+            e += f" (she says it is: {it['note'].rstrip('.')})"
+        entries.append(e)
+    q += f" You get {len(want)} file{'s' if len(want) > 1 else ''} as {p} pictures, in this order: " + "; ".join(entries) + ". "
+    q += CLIP_RULE
+    q += (" Answer with one line per file, in the same order: the file's tag, a colon, then its description on that same line. "
+          "No title, no preamble, no markdown." if own else
+          " Answer with one line per file, in the same order: the file's tag, a colon, then its description on that same line: "
+          + ("at most 80 words for a picture, " if any(it["kind"] != "clip" for it in want) else "")
+          + "a clip at most the words given with it. No title, no preamble, no markdown.")
+    for it in want:                       # a row's own focus: what is asked about that file
+        f = str(it.get("focus") or "").strip()
+        if f:
+            q += f" For {it.get('tag') or it['port']}: " + f + ("" if f[-1] in ".!?" else ".")
+    return q
 
 
 def question(want, own=False, clock=None, still=False):
@@ -373,17 +565,19 @@ def question(want, own=False, clock=None, still=False):
 
 
 def enhance_media(items, engine, server, cache, *, kinds, read=None, log=None, ask=None, system="", scene_s=None,
-                  folder=None, still=False):
+                  folder=None, still=False, windows=None):
     """✨ for the scene's files of `kinds` (("image",) with the engine that sees, ("sound",) with the one that hears): ONE call for
     all of them (D-429b), cache first (key = the files' hashes + question + model). Fills item["seen"]; returns rows
     {port, tag, src, text, note}, one per file. ask(server, model, question, parts) -> text (tests pass their own).
     system = her .md's text (D-437; "" = ours: the question alone), in the cache key too.
     scene_s (D-467): the scene's length — the track is sent as the part the scene uses (from its `start`, a WAV cut into
-    `folder`) and asked for its times on the scene's clock."""
+    `folder`) and asked for its times on the scene's clock.
+    D-746 / D-747: a clip (kinds with "clip") is sent as its frames at CLIP_SEE_FPS (clip_plan: the engine's frames_per_video x
+    image_mp megapixels shared by them) over the seconds the video model reads of it — windows = {port: seconds from its first frame} (the profile's clip_window; absent =
+    the whole clip) — each told with its moment, so the answer can give the clip's times."""
     import director_llm as L
-    import director_media as M
     log = log or (lambda *_: None)
-    want = [i for i in items if i["kind"] in kinds]
+    want = [i for i in items if i["kind"] in kinds and not (still and i["kind"] == "clip")]
     rows = [{"port": it["port"], "tag": it.get("tag", ""), "src": "none", "text": "", "note": ""} for it in want]
     if not want:
         return rows
@@ -415,22 +609,70 @@ def enhance_media(items, engine, server, cache, *, kinds, read=None, log=None, a
                 clock[it["port"]] = {"start": float(it.get("start") or 0.0), "dur": float(scene_s), "cut": bool(cut)}
                 if cut:
                     files[it["port"]] = cut
-    q = question(want, own=bool(str(system or "").strip()), clock=clock, still=still)
-    face = media_base_key(want, system, scene_s, kinds, still=still)
-    sett = L.settings_of(engine or {})                    # D-436: another seed = written again ("" = the key of before)
+    moments, used, out, mps = {}, {}, set(), {}                    # D-746: the clips, by the frames the video model reads
+    for it, r in zip(want, rows):
+        if it["kind"] != "clip":
+            continue
+        start = float(it.get("in_s") or 0.0)
+        s = (windows or {}).get(it["port"])
+        if s is None:                                     # no profile window: the whole clip
+            path = rd(it["file"])
+            s = M.clip_seconds(path) if path else None
+            s = (s - start) if s is not None else None
+        if not s or s <= 0:                               # this clip stays out with its note; the others are read
+            r["note"] = "the clip could not be read, or is too short for the video model (5 frames at least)"
+            out.add(it["port"])
+            continue
+        used[it["port"]] = round(float(s), 3)
+        moments[it["port"]], mps[it["port"]] = clip_plan(s, (engine or {}).get("frames_per_video"), (engine or {}).get("image_mp"))
     sysm = str(system or "").strip()                      # D-437: another system = written again ("" = the key of before)
-    key = "scn:" + hashlib.sha256(canonical([[it["hash"] for it in want], q, model] + ([sett] if sett else [])
-                                            + ([["system", sysm]] if sysm else [])
-                                            + ([["clock", clock]] if clock else [])).encode("utf-8")).hexdigest()[:32]
-    hit = cache.get(key)
-    src = "cache"
-    if hit and hit.get("text"):
-        got = hit["text"]
-    else:
+    face = media_base_key(want, system, scene_s, kinds, still=still, windows=used)
+    sett = L.settings_of(engine or {})                    # D-436: another seed = written again ("" = the key of before)
+
+    def plan(ws):
+        clips = [[it["hash"], float(it.get("in_s") or 0.0), used[it["port"]], len(moments[it["port"]]), mps[it["port"]]]
+                 for it in ws if it["kind"] == "clip"]
+        q = (_clip_question(ws, moments, used, own=bool(sysm)) if clips else
+             question(ws, own=bool(str(system or "").strip()), clock=clock, still=still))
+        key = "scn:" + hashlib.sha256(canonical([[it["hash"] for it in ws], q, model] + ([sett] if sett else [])
+                                                + ([["system", sysm]] if sysm else [])
+                                                + ([["clock", clock]] if clock else [])
+                                                + ([["clips", clips]] if clips else [])).encode("utf-8")).hexdigest()[:32]
+        return q, key, clips
+    mp = (engine or {}).get("image_mp")
+    while True:                                           # again only when a clip's frames could not be read: without it
+        ask_w = [it for it in want if it["port"] not in out]
+        if not ask_w:
+            return rows
+        q, key, clips = plan(ask_w)
+        hit = cache.get(key)
+        if hit and hit.get("text"):
+            got, src = hit["text"], "cache"
+            break
+        frames, lost = {}, False
+        for it, r in zip(want, rows):
+            if it["kind"] != "clip" or it["port"] in out:
+                continue
+            f = rd(it["file"])
+            got_f = (L.video_frames(f, 0, max_side=0, max_mp=mps[it["port"]],
+                                    at=[float(it.get("in_s") or 0.0) + t for t in moments[it["port"]]]) if f else [])
+            if len(got_f) == len(moments[it["port"]]):
+                frames[it["port"]] = got_f
+            else:
+                r["note"] = "the clip could not be read (its frames)"
+                out.add(it["port"])
+                lost = True
+        if lost:
+            continue
         parts, bad = [], []
         for it, r in zip(want, rows):
+            if it["port"] in out:
+                continue
+            if it["kind"] == "clip":
+                parts.extend(frames[it["port"]])
+                continue
             f = files.get(it["port"]) or rd(it["file"])
-            part = (L.sound_part(f) if it["kind"] == "sound" else L.image_part(f, max_mp=(engine or {}).get("image_mp"))) if f else None
+            part = (L.sound_part(f) if it["kind"] == "sound" else L.image_part(f, max_mp=mp)) if f else None
             if part:
                 parts.append(part)
             else:
@@ -438,37 +680,65 @@ def enhance_media(items, engine, server, cache, *, kinds, read=None, log=None, a
                 r["note"] = "the file could not be read (a sound must be WAV or MP3)"
         if bad:
             return rows
+        room = (((1024 + 768 * len(ask_w)) if sysm else 256 + 256 * len(ask_w))   # D-747: a clip's words grow with its seconds
+                + sum(2 * clip_words(c[2]) for c in clips))
         try:
             got = ask(server, model, q, parts) if ask else L.ask_with_system(
-                server, model, sysm, q, parts, max_tokens=(1024 + 768 * len(want)) if sysm else 256 + 256 * len(want), temperature=0.3)
+                server, model, sysm, q, parts, max_tokens=room, temperature=0.3)
         except L.LLMError as err:                # D-432 (her rule): the LLM said no = the workflow stops, nothing empty goes on
             raise L.LLMError(f"✨ {'audio' if sound else 'pictures'} of the scene: {err} The workflow stopped here.")
         got = "\n".join(" ".join(x.split()) for x in str(got).splitlines() if x.strip())
         cache.put(key, {"text": got, "model": model})
         cache.put(face, {"text": got, "model": model})    # D-496 A: the Scene's face, whatever model wrote it
         src = "llm"
-        log(f"✨ {len(want)} file(s) in one call: {model}")
-    mine, _notes = own_text(want, kinds, got if len(want) > 1 else " ".join(got.split()))
-    for r, m in zip(rows, mine):
-        r.update(src=src if m["text"] else "none", text=m["text"], note="" if m["text"] else "the answer did not name it")
+        log(f"✨ {len(ask_w)} file(s) in one call: {model}")
+        break
+    mine, _notes = own_text(ask_w, kinds, got if len(ask_w) > 1 else " ".join(got.split()))
+    by_port = {m["port"]: m for m in mine}
+    for it, r in zip(want, rows):
+        m = by_port.get(it["port"])
+        if m is not None:
+            r.update(src=src if m["text"] else "none", text=m["text"], note="" if m["text"] else "the answer did not name it")
     return rows
 
 
-def media_base_key(want, system, scene_s, kinds, still=False):
-    """The Scene face's key of a ✨ (D-496 A): the same files + rows' focus + her system + the scene's length, whatever model."""
-    return "scnf:" + hashlib.sha256(canonical([[it["hash"] for it in want], "image" if still else "", str(system or "").strip(),      # "" keeps its place: cached keys stay
-                                               [str(it.get("focus") or "").strip() for it in want],
-                                               float(scene_s or 0) if "sound" in kinds else 0.0,
-                                               [float(it.get("start") or 0.0) for it in want if "sound" in kinds]]).encode("utf-8")).hexdigest()[:32]
+def face_windows(sc):
+    """The locally knowable window. A different final render (Track, Stack, relay_finish) must miss this key."""
+    pf = sc["preflight"]
+    eff = pf["effective"]
+    t = pf["edit_time"] or h3_plan.timing(sc["duration"], eff["anchored"],
+                                         h3_plan.LAST_FRAME_CUT if eff["attach"] == "Last frame" else None)
+    return clip_windows(sc["media"], t)
 
 
-def peek_media(items, cache, *, kinds, system="", scene_s=None, still=False):
-    """D-496 A: the Scene's face before the Director's Run: the last ✨ of these files (any model) -> rows like enhance_media,
-    src 'cache'; nothing known = src 'wait' with NEEDS_RUN. Never fills the wire's items (a copy is read)."""
+def clip_windows(items, timing):
+    if not any(m["kind"] == "clip" for m in items):
+        return {}
+    from h3_profile import clip_window
+    return {m["port"]: clip_window({"time": timing}, m.get("dur_s"), edit=m.get("clip_role") == "edit" and m.get("send") is not False)
+            for m in items if m["kind"] == "clip"}
+
+
+def media_base_key(want, system, scene_s, kinds, still=False, windows=None):
+    """The face may reuse only a description of the same interval. Keep the keys of blocks without clips."""
+    key = [[it["hash"] for it in want], "image" if still else "", str(system or "").strip(),
+           [str(it.get("focus") or "").strip() for it in want], float(scene_s or 0) if "sound" in kinds else 0.0,
+           [float(it.get("start") or 0.0) for it in want if "sound" in kinds]]
+    if any(m["kind"] == "clip" for m in want):
+        if windows is None:
+            edit = next((m for m in want if m.get("clip_role") == "edit" and m.get("send") is not False), None)
+            timed = h3_plan.edit_timing(edit.get("video_s"))[0] if edit else None
+            windows = clip_windows(want, timed or h3_plan.timing(scene_s or 5, False))
+        key.append([[float(m.get("in_s") or 0), round(windows.get(m["port"], 0), 3)] for m in want if m["kind"] == "clip"])
+    return "scnf:" + hashlib.sha256(canonical(key).encode("utf-8")).hexdigest()[:32]
+
+
+def peek_media(items, cache, *, kinds, system="", scene_s=None, still=False, windows=None):
+    """The face before the Run. Never fill the wire's items."""
     want = [dict(i) for i in items if i["kind"] in kinds]
     if not want:
         return []
-    hit = cache.get(media_base_key(want, system, scene_s, kinds, still=still))
+    hit = cache.get(media_base_key(want, system, scene_s, kinds, still=still, windows=windows))
     if not (hit and hit.get("text")):
         return [{"port": it["port"], "tag": it.get("tag", ""), "src": "wait", "text": "", "note": NEEDS_RUN} for it in want]
     got = hit["text"]
@@ -531,24 +801,14 @@ def add_scene(wire, sc):
     return {"version": VERSION, "scenes": chain_of(wire) + [sc]}
 
 
-def normalize_chain(scenes):
+def normalize_chain(scenes, context=None):
     """Apply final-position rules (1..N) to an ordered list of scene dicts -> (scenes, notes)."""
     out, notes = [], []
     for idx, raw_sc in enumerate(scenes or ()):
         sc = json.loads(json.dumps(raw_sc))
-        attach = sc.get("attach", ATTACHES[0])
-        if idx > 0 and chained(idx, attach):
-            media = list(sc.get("media") or ())
-            dropped = [m for m in media if m.get("role") == "first frame"]
-            if dropped:
-                sc["media"] = [m for m in media if m.get("role") != "first frame"]
-                notes.append(f"Scene {idx + 1}: starts from the last frame of scene {idx} ({attach}); first_frame left out.")
-            longest = round(h3_plan.longest_s(attach, H3_MAX_S), 3)
-            if sc.get("fit") == FITS[1] and float(sc.get("duration") or 0) > longest + 1e-6:
-                orig_d = float(sc["duration"])
-                sc["duration"] = longest
-                sc["fit_cut"] = round(orig_d, 3)
-                notes.append(f"Scene {idx + 1}: R29: duration trimmed to {longest:.2f} s ({attach} limit).")
+        sc, more = resolve_scene(sc, n=idx + 1, context={**(context or {}),
+                                                   **previous_join(out[-1] if out else {})})
+        notes.extend(f"Scene {idx + 1}: {x}" for x in more)
         out.append(sc)
     return out, notes
 

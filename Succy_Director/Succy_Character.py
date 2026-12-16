@@ -31,6 +31,7 @@ if HERE not in sys.path:
 
 import director_inputs as inputs
 import director_cast as C  # noqa: E402
+import director_media as M
 from director_media import clip_of, from_input, save_images, save_voices  # noqa: E402,F401  (the tests reach them here too)
 import director_llm as L  # noqa: E402
 
@@ -79,7 +80,7 @@ class Succy_Subject:
             },
             "optional": {
                 "cast": ("SUCCY_CAST", {"tooltip": "The Subjects before this one: they chain into one Cast."}),
-                **{n: ("IMAGE", {"tooltip": "Pictures of this Subject (a batch = many pictures). Plug the last one and another opens."}) for n in IMAGES},
+                **{n: ("IMAGE", {"lazy": True, "tooltip": "Pictures of this Subject (a batch = many pictures). Plug the last one and another opens."}) for n in IMAGES},
                 **{n: ("AUDIO", {"lazy": True, "tooltip": "The voice (Character / Creature) or its sounds (Cloth / Item / Background / Style); a batch = many. Plug the last one and another opens."}) for n in VOICES},
                 "clip": ("VIDEO", {"lazy": True, "tooltip": "Optional: a video of this Subject (a file loaded by a video loader)."}),
             },
@@ -94,26 +95,53 @@ class Succy_Subject:
     SUCCY_CACHE = "none"
     CATEGORY = "Succy Pack"
 
-    def check_lazy_status(self, unique_id=None, dynprompt=None, **kw):
-        if inputs.still(dynprompt, unique_id):
-            return []
-        return [k for k in (*VOICES, "clip") if k in kw and kw[k] is None]
+    def check_lazy_status(self, options="{}", unique_id=None, dynprompt=None, **kw):
+        still = inputs.still(dynprompt, unique_id)
+        is_video = C.options_of(options)["subject_type"] == "Video"
+        if is_video:
+            if still:
+                return []
+            return [k for k in ("clip",) if k in kw and kw[k] is None]
+        want = IMAGES if still else (*IMAGES, *VOICES, "clip")
+        return [k for k in want if k in kw and kw[k] is None]
 
     def run(self, name="", description="", options="{}", cast=None, clip=None, unique_id=None, dynprompt=None, **media):
         still = inputs.still(dynprompt, unique_id)
+        opts = C.options_of(options)
+        is_video = opts["subject_type"] == "Video"
         folder, base = media_dir(), input_dir()
         notes = []
-        ports = {n: save_images(media.get(n), folder) for n in IMAGES if media.get(n) is not None}
-        ports.update({n: save_voices(media.get(n), folder) for n in VOICES if not still and media.get(n) is not None})
+        ports = {n: save_images(media.get(n), folder) for n in IMAGES if not is_video and media.get(n) is not None}
+        if not still and not is_video:
+            ports.update({n: save_voices(media.get(n), folder) for n in VOICES if media.get(n) is not None})
         if not still and clip is not None:
             clp = clip_of(clip)
+            if clp and is_video:
+                trim = M.trim_of(clip)
+                if trim:
+                    # Do not keep whole-file timing if the selected interval is unreadable.
+                    clp = {"file": clp["file"], "hash": clp["hash"], **trim, **M.video_metadata(clp["file"], **trim)}
             ports["clip"] = [clp] if clp else []
             if clp is None:
                 notes.append("The clip is not a file on disk: it is left out (load it with a video loader).")
-        rows = C.options_of(options)["items"]
-        if still:
+        rows = opts["items"]
+        if is_video:
+            rows = [] if still else [r for r in rows if isinstance(r, dict) and r.get("kind") == "clip"]
+        elif still:
             rows = [r for r in rows if isinstance(r, dict) and r.get("kind") == "image"]
         imgs, voices, clips, more = C.drawer(rows, ports, lambda rel, kind: from_input(rel, kind, base, folder) if base else None)
+        clip_meta_rep = None
+        if is_video:
+            imgs, voices, clips = [], [], clips[:1]
+            if clips:
+                media_row = clips[0]
+                for src, dst in (("w", "width"), ("h", "height")):
+                    if src in media_row:
+                        media_row[dst] = media_row[src]
+                src_row = next((r for r in rows if isinstance(r, dict) and r.get("kind") == "clip" and r.get("n") == clips[0].get("n")), None)
+                clip_meta_rep = {k: clips[0][k] for k in ("n", "has_sound", "dur_s", "frames", "width", "height", "fps", "in_s", "out_s") if clips[0].get(k) is not None}
+                if src_row:
+                    clip_meta_rep["src"] = src_row.get("port") or src_row.get("file") or ""
         notes += more
         is_auto = not bool(str(name or "").strip())
         name = C.auto_name(name, cast)                                  # D-430: empty = Subject_N (cast chain order)
@@ -127,6 +155,7 @@ class Succy_Subject:
         rep = {"name": name.strip(), "images": len(imgs), "voices": len(voices), "clip": bool(clips), "clips": len(clips),
                "cast": [c["name"] for c in C.people(out)], "enhance": enh, "notes": notes, "handles": C.handles(items),
                "ports": {p: len(v) for p, v in ports.items()},
+               **({"clip_meta": clip_meta_rep} if clip_meta_rep else {}),
                "stamp": f"{time.time():.6f}"}     # D-498: a report ComfyUI sends again (cached) is told from a new one
         say(f"{_TAG} @{rep['name']}: {len(imgs)} picture(s), {len(voices)} voice(s), {len(clips)} clip(s) · Cast of {len(rep['cast'])}")
         return {"ui": {"char_report": [json.dumps(rep)]}, "result": (out,)}

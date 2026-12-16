@@ -14,6 +14,7 @@
 # ====================================================================== #
 import hashlib                              # noqa: F401  (kept for the callers of P.hashlib)
 import json
+import math
 import os
 import re
 import sys
@@ -31,7 +32,7 @@ if _DIRECTOR not in sys.path:
 import director_project as project_mod      # noqa: E402
 from director_project import (              # noqa: E402,F401
     VERSION, SOURCES, CAST_KINDS, NAME, HANDLE, _uid, new_project, add_cast, add_segment, set_own, set_inherit,
-    cast_index, canonical, take_key)
+    cast_index, canonical, take_key, clip_role)
 _ref, _note, _plural = project_mod.ref_of, project_mod.note, project_mod.plural
 _media, _bare, _files, _find_take = project_mod.media, project_mod.bare, project_mod.files_of, project_mod.find_take
 
@@ -64,6 +65,9 @@ ANCHORED = ("Last frame", "Last frame + sound", "Latent relay")
 SOUNDED = ("Last frame + sound", "Latent relay")
 FALLBACK_ATTACH = "Last frame + sound"      # D-390 B: where an Attach that can't work here falls back (and says so)
 SLOT = {"image": "pic", "video": "vid", "audio": "snd"}
+EDIT_WHY = "an Edit source clip starts the video on its own first frame (Reference, New shot, no First / Last frames)."
+EDIT_SOUND_WHY = "the Edit source's ♪ is this scene's only sound. Switch its ♪ off to use the others."
+TRACK_SOUND_WHY = "the Audio Track (Exclusive) is this scene's only sound, the Edit source's ♪ is not used."
 
 # Every field of a segment: (where an inherited value comes from, default). prev = the segment before (seg 1: the project
 # defaults), project = the project itself, seed = base + n, flow = the segment before but carried on (the soundtrack's next
@@ -79,6 +83,7 @@ BASE_FIELDS = {
     "label": (None, ""), "note": (None, ""),
 }
 TAG = re.compile(r"<(Picture|Video|Audio) (\d+)>")
+VISUAL_RELATION = r"(?:fully_preserved|partially_preserved|attribute_transfer|weak_reference)\b"
 NOUN = {"Picture": "picture", "Video": "video", "Audio": "sound"}
 
 
@@ -122,6 +127,30 @@ def timing(duration, anchored, cut=None):
             "render_s": render / fps}
 
 
+def edit_timing(video_s):
+    """D-749: a scene with an Edit source lasts as long as the clip -> (timing, why not). keep = the clip's own frames at 24 fps,
+    render = the next 17k + 5, nothing cut from the head: frame 0 of the take is frame 0 of the clip. The frames past the clip
+    (tail_drop: the clip's last picture held, h3_render.edit_clip) are cut from the end. video_s = the clip's seconds after its
+    trim (director_media.video_length), None = not readable. why = the block's words when H3 cannot make it."""
+    fps = core.const("FPS")
+    if video_s is None:
+        return None, "its length cannot be read, so the scene has no duration. Use another file, or set it to Ref."
+    keep = int(round(float(video_s) * fps))
+    if keep < 5:
+        return None, f"too short: {_plural(keep, 'frame')} at {fps:g} fps, H3 needs at least 5."
+    render = core.align_frame_count(keep)
+    if render > TRAINED_MAX:
+        return None, f"too long: {float(video_s):.2f} s, H3 takes {TRAINED_MAX / fps:.2f} s at most. Trim the clip."
+    return {"keep": keep, "render": render, "overlap": 0, "drop": 0, "keep_s": keep / fps, "render_s": render / fps, "edit": True,
+            **({"tail_drop": render - keep} if render > keep else {})}, None
+
+
+def hands_tail(t):
+    """Can this take hand its last kept frames on still latent (the next scene's Latent relay)? They must end on H3's 17k + 5
+    grid: an Edit source ends where the clip ends, so only when no held frame was added (D-749)."""
+    return t["render"] >= TRIM and not (t.get("edit") and t.get("tail_drop"))
+
+
 def longest_s(attach, limit_s):
     """The most seconds a scene can ask without RENDERING past limit_s (and past the reference audio budget): the highest valid
     frame count inside it (core.trim_clip, 17k + 5), less the head an anchored Attach holds. attach = "New shot" when nothing is
@@ -148,10 +177,16 @@ def _video_sound(v, item):
     return bool(want and item and item.get("has_sound"))
 
 
-def refs(vals, by_id, mode, attach, c=None, prev_n=None):
+def edit_slots(vals, c):
+    """The video slots of a segment set to Edit source (R38: one at most)."""
+    return [i for i in range(1, c["slots"]["video"] + 1) if _ref(vals.get(f"vid{i}")) and clip_role(vals.get(f"vid{i}")) == "edit"]
+
+
+def refs(vals, by_id, mode, attach, c=None, prev_n=None, *, sync=False, edit_sound=False):
     """The references of a segment in the core's tag order -> [{kind, tag, ref, k, sound_tag?, carry?}] + counts.
     Slots are compact (an emptied slot makes the next ones move up, as the core does). Carry clip = reserved Video 1;
-    the voice = the first standalone sound. Not in Reference mode = no references at all (R7 / R8)."""
+    the voice = the first standalone sound. Not in Reference mode = no references at all (R7 / R8).
+    edit_sound (R45) = the Edit source's own sound is the only one."""
     c = c or core.contract()
     items, n_audio = [], 0
     if mode != "Reference":
@@ -170,7 +205,14 @@ def refs(vals, by_id, mode, attach, c=None, prev_n=None):
             sound = True
         else:
             it.update(ref=v["ref"], k=v["k"])
-            sound = _video_sound(v["raw"], by_id.get(v["ref"]))
+            raw = v["raw"] if isinstance(v["raw"], dict) else {}
+            if raw.get("origin") == "cast":
+                it["origin"] = "cast"
+            if clip_role(raw) == "edit":
+                it["clip_role"] = "edit"
+            elif raw.get("intent"):
+                it["intent"] = raw["intent"]
+            sound = not sync and _video_sound(v["raw"], by_id.get(v["ref"])) and (not edit_sound or it.get("clip_role") == "edit")
         if sound:
             n_audio += 1
             it["sound_tag"] = f"<Audio {n_audio}>"
@@ -182,6 +224,8 @@ def refs(vals, by_id, mode, attach, c=None, prev_n=None):
         if vitem and vitem.get("kind") == "person" and vitem.get("voice"):     # a person's voice = her sound item
             voice = (vitem["voice"], None)
         sounds = [voice] + [s for s in sounds if s[0] != voice[0]]
+    if edit_sound:
+        sounds = []
     cast_voices = {p["voice"] for p in by_id.values() if project_mod.actor(p) and p.get("voice")}   # D-740: a thing's sound is no voice
     for r in sounds:
         n_audio += 1
@@ -366,9 +410,21 @@ def compile_prompt(text, items, by_name, by_id, mode, depth=0):
     vids = {i["ref"]: i for i in items if i["kind"] == "video" and i.get("ref")}
     auds = {i["ref"]: i["tag"] for i in items if i["kind"] == "audio"}
 
+    aliases = project_mod.video_aliases(items, by_id)
+
     def swap(m):
         name, suffix = m.group(1), m.group(2)
+        alias = "@" + name.lower()
+        if alias in aliases:
+            if suffix != "sound":
+                return aliases[alias]
+            sound = next((r.get("sound_tag") for r in vids.values() if r["tag"] == aliases[alias]), None)
+            if sound:
+                return sound
         item = by_name.get(name.lower())
+        if item is None and alias.removesuffix("_audio") in aliases:        # a clip that is here with its pictures only (♪ off, R45, Sync)
+            notes.append(_note("R17", "warn", "prompt", f"@{name}: that clip's sound is not used in this segment; written as plain text."))
+            return name
         if item is None:
             notes.append(_note("R17", "block", "prompt", f"@{name} is not in the Cast."))
             return m.group(0)
@@ -431,7 +487,8 @@ def recipe(r, vals, eff, items, compiled, by_id, upstream, wired=""):
         else:
             m = _media(by_id.get(i["ref"]), i.get("k"), by_id) or {"hash": f"missing:{i['ref']}"}
             refs_out.append({"kind": i["kind"], **m, **({"sound": True} if i.get("sound_tag") else {}),
-                             **({"frame": i["frame"]} if i.get("frame") else {})})
+                             **({"frame": i["frame"]} if i.get("frame") else {}),
+                             **({"clip_role": "edit"} if i.get("clip_role") == "edit" else {})})
     sz = vals["size"]
     rec = {"v": VERSION, "node": eff["node"], "mode": eff["mode"], "model": vals["model"],
            "loras": [[str(a), float(b)] for a, b in (vals.get("loras") or [])], "turbo": vals.get("turbo") or "",
@@ -442,6 +499,8 @@ def recipe(r, vals, eff, items, compiled, by_id, upstream, wired=""):
            "overlap": eff["time"]["overlap"], "steps": eff["steps"], "cfg": eff["cfg"], "sampler": vals["sampler"],
            "scheduler": vals["scheduler"], "shift": [float(vals["shift_video"]), float(vals["shift_audio"])],
            "seed": int(vals["seed"]), "attach": eff["attach"], "upstream": upstream}
+    if eff["time"].get("edit"):                  # D-749: cut from the tail, the clip held to the render: never a take made before
+        rec["edit_frames"] = eff["time"]["keep"]
     if eff.get("fx_windows"):
         rec["fx_windows"] = [_bare(w) for w in eff["fx_windows"]]
     if wired:                                   # the models on the wires (h3_render.fingerprint): a new UNET = new takes
@@ -474,10 +533,11 @@ def _fx_place(start, onset, lead, t, drop_s, notes, floor=0.0):
     itself would put it (a `#` with no line before it keeps the file's moment)."""
     own = drop_s + max(0.0, float(onset) - float(start))
     hit = max(own, drop_s + float(lead) + FX_GAP_S, floor) if float(lead) > 0 else own
-    last = t["render_s"] - FX_TAIL_S
+    end = t["keep_s"] if t.get("edit") else t["render_s"]     # D-749: an Edit scene is seen up to the clip's end
+    last = end - FX_TAIL_S
     if float(lead) > 0 and hit > last:    # the file's own moment is never moved
         notes.append(_note("fit", "warn", "soundtrack", f"the sound effect should start at {hit:.2f} s (after the lines before "
-                                                         f"it) but the video ends at {t['render_s']:.2f} s: it starts at "
+                                                         f"it) but the video ends at {end:.2f} s: it starts at "
                                                          f"{max(drop_s, last):.2f} s. Make the scene longer."))
         hit = max(drop_s, last)
     shift = hit - (float(onset) - float(start))     # the file is read from `start`
@@ -493,32 +553,222 @@ def _model_kind(model):
     return "fl2va" if fl else ("ref2va" if ref else "")
 
 
-def _attach(r, prev, vals, mode, project, upstream_take, c, by_id):
-    """Which Attach this segment really uses -> (used, off{option: why}, notes). An option that can't work here is off with
-    its reason (R2-R5); if it was the chosen one, the segment falls back to Last frame + sound and says so (D-390 B)."""
-    n, off, notes = r["n"], {}, []
-    if prev is None and not project.get("start_from"):
-        return None, off, notes                                          # R1: nothing before seg 1
-    want = vals["attach"] if vals["attach"] in ATTACHES else "New shot"
-    pn = prev["n"] if prev else 0
-    if prev is None:
-        off["Latent relay"] = ("R3", "The start clip has no saved latent tail. Pick Last frame.")
+def _state(states, key, on=True, show=True, why=None, value=None, rule=None):
+    states[key] = {"show": show, "on": on, "why": why, "value": value, "rule": rule}
+
+
+def edit_canvas(sources, budget):
+    """D-757. One pass-1 canvas for Collect. MP off uses the first measured Edit's area.
+    The Bridge supplies its ordinary, already snapped manual size. Mirror in scene-preflight.js.
+    """
+    if not sources or budget.get("enabled") is False:
+        return None
+    match = not budget.get("override")
+    size = budget.get("manual")
+    area = (budget.get("megapixels") or 0) * 1_000_000
+    scale = budget.get("scale_by") or 1
+    notes, first = [], None
+    for n, src in sources:
+        w, h = src.get("w", src.get("width")), src.get("h", src.get("height"))
+        if not all(type(d) in (float, int) and 1 <= d <= 2**31 for d in (w, h)):
+            if budget.get("measured"):
+                notes.append(_note("R42", "warn", "size", f"Scene {n}: unreadable Edit dimensions. Using the film size."))
+            continue
+        if not match:
+            if size and w * size["h"] != h * size["w"]:
+                medium = "picture" if src.get("kind") == "image" else "clip"
+                ratio = math.floor(w / h * 100 + 0.5) / 100
+                notes.append(_note("R43", "warn", "size",
+                                   f"Scene {n}: {medium} {ratio:.2f}:1 → render {size['w']}×{size['h']}. H3 will reframe/crop."))
+            continue
+        area = area or w * h
+        factor = math.sqrt(area / (w * h)) * scale
+        cw, ch = (max(1, math.floor(d * factor / 32 + 0.5)) * 32 for d in (w, h))
+        if first is None:
+            size, first = {"w": cw, "h": ch}, n
+        elif size != {"w": cw, "h": ch}:
+            notes.append(_note("R44", "block", "size",
+                               f"Match Edit needs one film size. Scene {first} needs {size['w']}×{size['h']}, "
+                               f"scene {n} needs {cw}×{ch}. Choose a common preset or Custom on the Bridge."))
+    return {"match": match, "size": size if first or not match or budget.get("measured") else None, "notes": notes}
+
+
+def preflight(facts, c=None):
+    """D-755. Resolve ordered VideoUses before assigning slots. Only facts, no files, project or model calls.
+    Missing video_s = not yet measured. Explicit None = measured but unreadable.
+    """
+    cap = (c or core.FALLBACK)["slots"]["video"]
+    n = facts.get("n", 1)
+    prev = facts.get("has_prev", n > 1)
+    pn = n - 1
+    states, notes = {}, []
+    media = facts.get("media") or {}
+    videos = [v for v in facts.get("videos") or [] if v.get("send", True)]
+    edits = [v for v in videos if v["role"] == "edit"]
+    edit = edits[0] if edits else None
+    eid = edit["media_id"] if edit else None
+    src = media.get(eid) or {}
+    if len(edits) > 1:
+        notes.append(_note("R38", "block", "refs", f"{len(edits)} clips are Edit source: a scene edits one video. "
+                                                   "Set the others to Reference."))
+    elif edit and len(videos) > cap:
+        notes.append(_note("R12", "block", "refs", f"Edit source with {len(videos)} videos exceeds the {cap} slots. Switch off a clip."))
+
+    want = facts.get("attach")
+    attach = want if prev and want in ATTACHES else "New shot"
+    first, last = facts.get("first_frame"), facts.get("last_frame")
+    # Keep the historical auto selection in fields, even when R39 masks it.
+    if attach in ANCHORED and not edit:
+        first = None
+    origin = facts.get("track_origin", "none")
+    allow_flow = not edit and origin != "skip"
+    sync = bool(facts.get("sync") and (origin != "flow" or allow_flow))
+    mode = facts.get("mode") or "auto"
+    if mode == "auto":
+        mode = ("First / Last" if first or last else "Reference" if videos or sync or facts.get("has_other_refs")
+                else "Text only")
+    field_mode = mode
+    if sync:
+        mode = "First / Last" if first else "Reference"
+    if edit:
+        for option in MODES[1:]:
+            _state(states, "mode:" + option, False, why=EDIT_WHY, value="Reference", rule="R39")
+        if field_mode != "Reference":
+            notes.append(_note("R39", "info", "mode", f"{field_mode} is kept for later: {EDIT_WHY}"))
+        mode = "Reference"
+    mk = _model_kind(facts.get("model"))
+    if mk == "fl2va":
+        _state(states, "mode:Reference", False, why="This model is First / Last only. Pick a ref2va or hybrid model.",
+               value=mode, rule="R23")
+    elif mk == "ref2va":
+        _state(states, "mode:First / Last", False, why="This model has no First / Last. Pick an fl2va or hybrid model.",
+               value=mode, rule="R24")
+    conflict = states.get("mode:" + mode)
+    if conflict:
+        notes.append(_note(conflict["rule"], "block", "mode", conflict["why"]))
+
+    off = {}
+    if not prev:
+        _state(states, "attach", show=False, value="New shot", rule="R1")
+    elif edit:
+        off = {a: ("R39", EDIT_WHY) for a in ATTACHES[1:]}
+        _state(states, "attach", False, why=EDIT_WHY, value="New shot", rule="R39")
+        if attach != "New shot":
+            notes.append(_note("R39", "info", "attach", f"{want} is kept for later: {EDIT_WHY}"))
+        attach = "New shot"
     else:
-        ps, s = prev["values"]["size"], vals["size"]
-        if (ps["w"], ps["h"]) != (s["w"], s["h"]):
+        ps, size = facts.get("prev_size"), facts.get("size")
+        if facts.get("start_from"):
+            off["Latent relay"] = ("R3", "The start clip has no saved latent tail. Pick Last frame.")
+        elif ps and size and (ps["w"], ps["h"]) != (size["w"], size["h"]):
             off["Latent relay"] = ("R2", f"Latent relay needs the same size as seg {pn} ({ps['w']}×{ps['h']}). "
                                          "Pick Last frame, or match the size.")
-        elif upstream_take is not None and "tail.latent" not in (upstream_take.get("files") or []):
+        elif facts.get("prev_has_tail") is False:
             off["Latent relay"] = ("R3", f"Seg {pn}'s take has no saved latent tail. Re-run seg {pn}, or pick Last frame.")
-    if mode != "Reference":
-        off["Carry clip"] = ("R4", "Carry clip rides on a reference video: only in Reference mode.")
-    elif sum(1 for i in range(1, c["slots"]["video"] + 1) if _ref(vals.get(f"vid{i}"))) >= c["slots"]["video"]:
-        off["Carry clip"] = ("R5", f"All {c['slots']['video']} video slots are taken. Free one, or pick another Attach.")
-    used = want
-    if want in off:
-        used = FALLBACK_ATTACH
-        notes.append(_note(off[want][0], "warn", "attach", f"{off[want][1]} Using {FALLBACK_ATTACH} for now."))
-    return used, {k: v[1] for k, v in off.items()}, notes
+        if mode != "Reference":
+            off["Carry clip"] = ("R4", "Carry clip rides on a reference video: only in Reference mode.")
+        elif len(videos) >= cap:
+            off["Carry clip"] = ("R5", f"All {cap} video slots are taken. Free one, or pick another Attach.")
+        if attach in off:
+            rule, why = off[attach]
+            attach = FALLBACK_ATTACH
+            notes.append(_note(rule, "warn", "attach", f"{why} Using {attach} for now."))
+    for opt, (rule, why) in off.items():
+        _state(states, "attach:" + opt, False, why=why, value=attach, rule=rule)
+    previous = facts.get("prev_time")
+    if attach == "Latent relay" and previous and previous.get("edit") and not hands_tail(previous):
+        why = (f"Latent relay can't continue seg {pn}: it lasts as long as its Edit source, {previous['keep']} frames, and the latent "
+               + (f"tail needs {TRIM}" if previous["keep"] < TRIM else "tail only ends on H3's frame grid (17k + 5)")
+               + ". Pick Last frame or Last frame + sound.")
+        _state(states, "attach:Latent relay", False, why=why, value=attach, rule="R41")
+        notes.append(_note("R41", "block", "attach", why))
+    if facts.get("prev_turn") and facts.get("prev_attach") != "Latent relay" and "Latent relay" not in off:
+        why = (f"Seg {pn} plays ping pong and has no incoming latent tail to rewind to. "
+               f"Pick Last frame on seg {n} or turn off ping pong on seg {pn}.")
+        _state(states, "attach:Latent relay", False, why=why, value=attach, rule="R47")
+        if attach == "Latent relay":
+            notes.append(_note("R47", "block", "attach", why))
+    anchored = attach in ANCHORED
+    if mode == "Text only":
+        _state(states, "refs", False, why="Text only uses no references. Switch to Reference to use them.", rule="R7")
+    elif mode == "First / Last":
+        _state(states, "refs", False, why="First / Last takes no references (core fl2va). "
+               "Use Reference mode with Guides at 0 s and at the end.", rule="R8")
+    if mode != "First / Last":
+        first = last = None
+        for key in ("first_frame", "last_frame"):
+            if edit:
+                _state(states, key, False, why=EDIT_WHY, rule="R39")
+            else:
+                _state(states, key, show=False, rule="R9")
+    elif anchored:
+        first = None
+        _state(states, "first_frame", False, why=f"Set by Attach: the last frame of seg {pn}.", rule="R10")
+    carry = int(attach == "Carry clip")
+    if carry:
+        _state(states, "vid:reserved", False, why=f"Reserved: carries the end of seg {pn}.", rule="R6")
+    admitted = videos[:cap - carry] if mode == "Reference" else []
+    if len(admitted) + carry >= cap:
+        _state(states, "add:video", False, why=f"{cap} / {cap} videos: H3 takes {cap} at most.", rule="R12")
+    for i, v in enumerate(videos[:cap], 1):
+        m = media.get(v["media_id"]) or {}
+        if m.get("has_sound") is False:
+            _state(states, f"vid{v.get('slot', i)}:sound", show=False, value=False, rule="R14")
+        if i <= len(admitted) and v["role"] != "edit":
+            nf = _clip_frames(m)
+            if nf is not None and nf < 5:
+                name = m.get("name") or v["media_id"]
+                notes.append(_note("R15", "block", "refs", f"<Video {i + carry}> @{name}: Too short: H3 needs at least 5 frames."))
+
+    duration = float(facts.get("duration") or 5.0)
+    timed = None
+    if edit:
+        if "video_s" in src or src.get("dur_s") is not None:
+            timed, why = edit_timing(src.get("video_s", src.get("dur_s")))
+            if why:
+                notes.append(_note("R40", "block", "duration", f"Edit source {src.get('tag') or ''}: {why}".replace(" :", ":")))
+            else:
+                duration = round(timed["keep_s"], 4)
+        for key, value in (("duration", duration), ("fit", "cut to the scene"), ("speech_fit", False)):
+            _state(states, key, False, why=EDIT_WHY, value=value, rule="R39")
+    elif facts.get("track_s") is not None:
+        duration = float(facts["track_s"])
+    else:
+        left = facts.get("audio_left")
+        if facts.get("fit") == "scene = audio length" and left is not None and left >= 0.2:
+            duration = round(min(longest_s(attach, 15), left), 3)
+        elif facts.get("speech_fit") and not sync and facts.get("speech_need"):
+            duration = max(duration, min(round(longest_s(attach, 15), 3), facts["speech_need"]))
+    # One owner of the scene's sound: Track Exclusive > Edit ♪ > Sync > the scene's own mix. The others only grey.
+    exclusive = origin == "exclusive"
+    has_edit_sound = bool(edit and edit in admitted and edit.get("sound") and src.get("has_sound") is not False)
+    edit_sound = has_edit_sound and not exclusive
+    if edit_sound:
+        for key in ("soundtrack", "voice", "snd"):
+            _state(states, key, False, why=EDIT_SOUND_WHY, rule="R45")
+        for i, v in enumerate(admitted, 1):
+            if v is not edit and (media.get(v["media_id"]) or {}).get("has_sound") is not False:
+                _state(states, f"vid{v.get('slot', i)}:sound", False, why=EDIT_SOUND_WHY, value=False, rule="R45")
+        notes.append(_note("R45", "info", "sound", ("Sync is kept for later: " if sync else "") + EDIT_SOUND_WHY))
+        sync = False
+    elif has_edit_sound:
+        _state(states, f"vid{edit.get('slot', videos.index(edit) + 1)}:sound", False, why=TRACK_SOUND_WHY, value=False, rule="R46")
+        notes.append(_note("R46", "info", "sound", TRACK_SOUND_WHY))
+    effective = {"mode": mode, "attach": attach, "chained": attach != "New shot", "anchored": anchored,
+                 "first_frame": first, "last_frame": last, "duration": duration, "edit_id": eid,
+                 "edit_sound": edit_sound, "audio_owner": "track" if exclusive else "edit" if edit_sound else "sync" if sync else "scene",
+                 "sync": sync, "allow_flow": allow_flow, "video_ids": [v["media_id"] for v in admitted]}
+    canvas = facts.get("film_canvas")
+    if not canvas and edit and "canvas" in facts:
+        canvas = edit_canvas(facts.get("canvas_sources") or [(n, src)], facts["canvas"])
+    if canvas and edit:
+        effective["canvas"] = canvas
+        if canvas["match"]:
+            _state(states, "size", False, why="Match Edit", value=canvas["size"], rule="R42")
+        if not facts.get("film_canvas") or facts.get("announce_canvas"):
+            notes.extend(canvas["notes"])
+    return {"version": 1, "effective": effective, "field_mode": field_mode, "edit_time": timed, "states": states,
+            "notes": notes, "blocked": any(x["level"] == "block" for x in notes)}
 
 
 def _node(mode, model):
@@ -533,6 +783,9 @@ def _node(mode, model):
 
 def _clip_frames(item):
     fps = core.const("FPS")
+    if item.get("frames") is not None and item.get("dur_s") is not None:
+        # Measured packets already exclude the part before an open-ended trim.
+        return int(round(float(item["dur_s"]) * fps))
     a, b = item.get("in_s"), item.get("out_s") if item.get("out_s") is not None else item.get("dur_s")
     if b is None:
         return None
@@ -547,53 +800,84 @@ def plan(project, ctx=None):
     exists = ctx.get("exists") or os.path.isfile
     by_id, by_name = cast_index(project)
     resolved = resolve(project, c)
+    # Director/Inspector work before the budget exists. Only the Bridge can arbitrate
+    # multiple Edits, after Inspector exclusions, before R2, relay_finish and recipe().
+    canvas, sources = None, []
+    if ctx.get("canvas") is not None:
+        for row in resolved:
+            vals = row["values"]
+            for i in edit_slots(vals, c)[:1]:
+                sources.append((row["n"], by_id.get(_ref(vals[f"vid{i}"])[0]) or {}))
+        canvas = edit_canvas(sources, ctx["canvas"])
+        if canvas and canvas["size"]:
+            for row in resolved:
+                row["values"]["size"] = canvas["size"]
     segs = {s["uid"]: s for s in project["segments"]}
     chosen = project.get("chosen") or {}
-    out, prev, prev_key = [], None, None
+    out, prev, prev_key, muted = [], None, None, False
     if project.get("start_from"):
         sf = project["start_from"]
         prev_key = "start:" + ((_media(by_id.get(sf.get("cast_id"))) or {}).get("hash", "?")) + f"@{sf.get('frame')}"
     for r in resolved:
         n, vals, seg = r["n"], r["values"], segs[r["uid"]]
-        notes, states = [], {}
-
-        def state(key, on=True, show=True, why=None):
-            states[key] = {"show": show, "on": on, "why": why}
-
         pn = prev["n"] if prev else None
-        mode = vals["mode"] if vals["mode"] in MODES else "Reference"
-        mk = _model_kind(vals["model"])
-        if mk == "fl2va":                                                 # R23
-            state("mode:Reference", on=False, why="This model is First / Last only. Pick a ref2va or hybrid model.")
-        if mk == "ref2va":                                                # R24
-            state("mode:First / Last", on=False, why="This model has no First / Last. Pick an fl2va or hybrid model.")
-        if states.get(f"mode:{mode}", {}).get("on") is False:
-            notes.append(_note("R23" if mode == "Reference" else "R24", "block", "mode", states[f"mode:{mode}"]["why"]))
-
         up_take = _find_take(segs[prev["uid"]], prev_key) if prev and prev_key else None
-        attach, attach_off, more = _attach(r, prev, vals, mode, project, up_take, c, by_id)
-        notes += more
-        if attach is None:
-            state("attach", show=False)                                   # R1
-        for opt, why in attach_off.items():
-            state(f"attach:{opt}", on=False, why=why)
-        anchored = attach in ANCHORED
-        t = timing(vals["duration"], anchored, LAST_FRAME_CUT if attach == "Last frame" else None)
         sv = vals.get("soundtrack")
-        # Sync with her First frame (the track is locked there; in Reference, below, too)
-        locked = bool(mode == "First / Last" and vals.get("first_frame") is not None and isinstance(sv, dict) and sv.get("sing")
-                      and sv.get("send"))
+        videos = []
+        for i in range(1, c["slots"]["video"] + 1):
+            v = vals.get(f"vid{i}")
+            if _ref(v):
+                slot = v if isinstance(v, dict) else {}
+                videos.append({"media_id": _ref(v)[0], "origin": slot.get("origin", "scene"), "role": clip_role(v), "slot": i,
+                               "sound": slot.get("sound", True), "send": True, "intent": slot.get("intent", "")})
+        videos.extend(seg.get("video_overflow") or [])
+        media = {v["media_id"]: by_id.get(v["media_id"]) or {} for v in videos}
+        for v in videos:
+            item = media[v["media_id"]]
+            if "has_sound" not in item:
+                item = media[v["media_id"]] = {**item, "has_sound": False}
+            if v["role"] == "edit" and "video_s" not in item and "dur_s" not in item:
+                media[v["media_id"]] = {**item, "video_s": None}
+        has_prev = bool(prev or project.get("start_from"))
+        flowed = r["src"].get("soundtrack") != "own"
+        if flowed and muted:                     # R45: the track an Edit source's ♪ greys does not start in the scene after
+            sv = None
+        origin = "flow" if flowed else "local"
+        if not flowed and isinstance(sv, dict) and (by_id.get(sv.get("ref")) or {}).get("from_track"):
+            origin = "exclusive" if sv.get("sing") else "shared"
+        pf = preflight({**vals, "n": n, "has_prev": has_prev, "start_from": not prev and has_prev,
+                        "videos": videos, "media": media, "track_origin": origin,
+                        "sync": isinstance(sv, dict) and sv.get("sing") and sv.get("send"),
+                        "film_canvas": canvas, "announce_canvas": bool(canvas and n == sources[0][0]),
+                        "prev_size": prev["values"]["size"] if prev else None,
+                        "prev_time": out[-1]["time"] if out else None,
+                        "prev_turn": segs[prev["uid"]].get("ping_pong") if prev else None,
+                        "prev_attach": out[-1]["attach"] if out else None,
+                        "prev_has_tail": None if up_take is None else "tail.latent" in (up_take.get("files") or [])}, c)
+        notes, states, effective = pf["notes"], pf["states"], pf["effective"]
+
+        def state(key, on=True, show=True, why=None, rule=None, value=None):
+            _state(states, key, on, show, why, vals.get(key) if value is None else value, rule)
+
+        muted = effective["edit_sound"] or (flowed and muted)
+        mode, anchored = effective["mode"], effective["anchored"]
+        attach = effective["attach"] if has_prev else None
+        edits = effective["edit_id"] is not None
+        t = pf["edit_time"] or timing(vals["duration"], anchored, LAST_FRAME_CUT if attach == "Last frame" else None)
+        if effective["edit_sound"] or (flowed and not effective["allow_flow"]):
+            sv = None
+        locked = bool(effective["first_frame"] is not None and effective["sync"])
         if locked and not anchored:              # nothing cut from the head: frame 0 is her picture
             t = {**t, "keep": t["render"], "drop": 0, "keep_s": t["render_s"], "locked": True}
-        if (project.get("relay_finish") and t["render"] >= TRIM and n < len(resolved)
-                and resolved[n]["values"]["attach"] == "Latent relay"
+        if (project.get("relay_finish") and not edits and t["render"] >= TRIM and n < len(resolved)
+                and resolved[n]["values"]["attach"] == "Latent relay" and not edit_slots(resolved[n]["values"], c)
                 and resolved[n]["values"]["size"] == vals["size"]):
             # A spare H3 chunk places the visible cut before the degraded tail (Geiru / Motion Context). — Succubus
             render = t["render"] + 17
             t = {**t, "render": render, "render_s": render / core.const("FPS"), "tail_drop": 17}
-        items, counts = refs(vals, by_id, mode, attach, c, pn)
+        items, counts = refs(vals, by_id, mode, attach, c, pn, sync=effective["sync"], edit_sound=effective["edit_sound"])
         if mode == "First / Last":
-            items = frames_tags(vals, anchor=attach in ("Last frame", "Last frame + sound"))
+            items = frames_tags(effective, anchor=attach in ("Last frame", "Last frame + sound"))
         st = None
         if isinstance(sv, dict) and sv.get("ref"):
             item = by_id.get(sv["ref"])
@@ -607,7 +891,6 @@ def plan(project, ctx=None):
                 before = out[-1] if out else None
                 bst = (before or {}).get("soundtrack")
                 same = bool(bst and bst.get("hash") == (_media(item, None, by_id) or {}).get("hash"))
-                flowed = r["src"].get("soundtrack") != "own"
                 track_relay = bool(same and item.get("from_track") and attach not in (None, "New shot"))
                 goes_on = same and not item.get("from_track") and (flowed or (attach not in (None, "New shot") and start <= 1e-6))
                 if goes_on:
@@ -682,7 +965,7 @@ def plan(project, ctx=None):
         # her copied effects, each held where its own file sounds (h3_core.lock_window): the Scene's effect and the others.
         # Not beside a Sync track: the whole sound is that file's.
         windows = [st] if st and st.get("window") else []
-        if not (isinstance(sv, dict) and sv.get("sing") and sv.get("send")):
+        if not effective["edit_sound"] and not (isinstance(sv, dict) and sv.get("sing") and sv.get("send")):
             drop_s = t["drop"] / core.const("FPS")
             for x in seg.get("fx_more") or []:
                 item = by_id.get(x["ref"])
@@ -699,43 +982,22 @@ def plan(project, ctx=None):
                                 **({"tag": tag} if tag else {})})
             _fx_follow(windows, t, drop_s, notes)
 
-        # ---- REGOLE on the reference fields
-        if mode == "Text only":
-            state("refs", on=False, why="Text only uses no references. Switch to Reference to use them.")       # R7
-        elif mode == "First / Last":
-            state("refs", on=False, why="First / Last takes no references (core fl2va). "
-                                        "Use Reference mode with Guides at 0 s and at the end.")                 # R8
-        if mode != "First / Last":
-            state("first_frame", show=False)                                                                     # R9
-            state("last_frame", show=False)
-        elif anchored:
-            state("first_frame", on=False, why=f"Set by Attach: the last frame of seg {pn or 0}.")               # R10
-        if attach == "Carry clip":
-            state("vid:reserved", on=False, why=f"Reserved: carries the end of seg {pn or 0}.")                  # R6
         mx = c["slots"]
         if counts["image"] >= mx["image"]:
-            state("add:picture", on=False, why=f"{mx['image']} / {mx['image']} pictures: H3 takes {mx['image']} at most.")   # R11
-        if counts["video"] >= mx["video"]:
-            state("add:video", on=False, why=f"{mx['video']} / {mx['video']} videos: H3 takes {mx['video']} at most.")       # R12
+            state("add:picture", on=False, rule="R11", why=f"{mx['image']} / {mx['image']} pictures: H3 takes {mx['image']} at most.")   # R11
         if counts["audio"] >= mx["audio"]:
-            state("add:sound", on=False, why=f"{mx['audio']} / {mx['audio']} sounds: H3 takes {mx['audio']} at most "
+            state("add:sound", on=False, rule="R13", why=f"{mx['audio']} / {mx['audio']} sounds: H3 takes {mx['audio']} at most "
                                              "(a video's own sound doesn't count).")                             # R13
         if counts["audio"] > mx["audio"]:
             notes.append(_note("R13", "block", "refs", f"{counts['audio']} / {mx['audio']} sounds: the voice takes a sound slot too."))
-        for i in range(1, mx["video"] + 1):
-            ref = _ref(vals.get(f"vid{i}"))
-            if ref and not (by_id.get(ref[0]) or {}).get("has_sound"):
-                state(f"vid{i}:sound", show=False)                                                               # R14
         for it in items:
             item = by_id.get(it.get("ref")) if it.get("ref") else None
             if it.get("ref") and item is None:
                 notes.append(_note("cast", "block", "refs", f"{it['tag']}: its Cast item was removed."))
                 continue
-            if it["kind"] == "video" and item is not None:
+            if it["kind"] == "video" and item is not None and it.get("clip_role") != "edit":     # an Edit source: R40
                 nf = _clip_frames(item)
-                if nf is not None and nf < 5:
-                    notes.append(_note("R15", "block", "refs", f"{it['tag']} @{item['name']}: Too short: H3 needs at least 5 frames."))
-                elif nf is not None and (nf > t["render"] or nf > TRAINED_MAX):
+                if nf is not None and (nf > t["render"] or nf > TRAINED_MAX):
                     notes.append(_note("R16", "warn", "refs", f"{it['tag']} @{item['name']}: Cut to this segment's {_s(t['render_s'])} s."))
             if item is not None:
                 for f in _files(item, by_id):
@@ -767,6 +1029,16 @@ def plan(project, ctx=None):
             raw = vals["prompt"] if isinstance(vals["prompt"], str) else (vals["prompt"] or {}).get("text", "")
         compiled, pnotes = compile_prompt(raw, items, by_name, by_id, mode)
         notes += pnotes
+        if src == "Text":
+            for it in items:
+                if not it.get("intent"):
+                    continue
+                tag = it["tag"]
+                if re.search(r"(?im)^\s*" + re.escape(tag) + r"[^\n]*:\s*" + VISUAL_RELATION, compiled):
+                    continue  # Keep & edit: an explicit relation in her prompt wins.
+                intent, more = compile_prompt(it["intent"], items, by_name, by_id, mode)
+                notes += more
+                compiled = (compiled.rstrip() + f"\n{tag}: attribute_transfer - {intent}").strip()
         if attach == "Carry clip":
             compiled = (compiled.rstrip() + " Continue seamlessly from <Video 1>.").strip()
         quiet = silent_voices(compiled, items) if raw and mode == "Reference" else []    # nothing written yet = nobody left out
@@ -794,8 +1066,9 @@ def plan(project, ctx=None):
         # ---- duration (R29, R30, R31, R36)
         if t["keep"] > TRAINED_MAX:
             notes.append(_note("R29", "warn", "duration", "Past H3's trained range (~15 s): it may drift."))
-        state("duration", why=f"{_s(vals['duration'])} s → {t['render']} frames · renders {_s(t['render_s'])} s · "
-                               f"keeps {_s(t['keep_s'])} s")                                                     # R30
+        state("duration", on=not edits, value=effective["duration"], rule="R39" if edits else "R30", why=(f"as long as the Edit source · {t['keep_s']:.2f} s" if t.get("edit") else
+                                             f"{_s(vals['duration'])} s → {t['render']} frames · renders {_s(t['render_s'])} s · "
+                                             f"keeps {_s(t['keep_s'])} s"))                                       # R30
         if vals["ref_size"] == "max" and mode == "Reference":
             state("ref_size", why="Best likeness, several times slower.")                                        # R31
         if r["src"]["seed"] != "own":
@@ -839,13 +1112,13 @@ def plan(project, ctx=None):
                     **({"media_changed": True} if src == "LLM" and "bound_refs" in written
                        and written["bound_refs"] != rec["refs"] else {}),
                     "cached": cached, "chosen": ch, "changed": bool(ch and ch != key), "stale": stale,
-                    "states": states, "notes": notes, "blocked": bool(blocks), "line": line})
+                    "effective": effective, "states": states, "notes": notes, "blocked": bool(blocks), "line": line})
         prev, prev_key = r, key
     total = sum(1 for s in out if s["blocked"])
     lines = [s["line"] for s in out]
     if not c["ok"]:
         lines.insert(0, core.contract_text(c))
-    return {"contract": c, "segments": out, "blocks": total + (0 if c["ok"] else 1), "lines": lines}
+    return {**({"canvas": canvas} if canvas else {}), "contract": c, "segments": out, "blocks": total + (0 if c["ok"] else 1), "lines": lines}
 
 
 def _counts_text(counts):

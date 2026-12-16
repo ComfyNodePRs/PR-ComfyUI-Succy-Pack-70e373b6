@@ -74,6 +74,11 @@ def scenes(project, ctx=None):
         pictures, counts = P.refs(values, by_id, mode, values["attach"], {"slots": slots})
         media = [DP.media(by_id.get(r["ref"]), r.get("k"), by_id) for r in pictures]
         recipe = {"family": NAME, "refs": media}
+        # Only surviving slots count. Inspector exclusions can remove or renumber the source.
+        source = next((r for r in pictures if by_id.get(r["ref"], {}).get("image_role") == "edit"), None)
+        if source:
+            row["edit_source"] = source
+            recipe["edit_source"] = source["tag"]
         text = values["prompt"]
         if isinstance(text, dict):
             text = text.get("text", "")
@@ -93,7 +98,23 @@ def scenes(project, ctx=None):
             notes.append(DP.note("slots", "warn", "refs", f"{len(pictures)} pictures selected. "
                                  f"Above {LIMITS['images']} memory use grows. All pictures are kept."))
         result.append({**row, "refs": pictures, "counts": counts, "mode": mode, "attach": values["attach"],
-                       "prompt": text, "recipe": recipe, "key": DP.take_key(recipe), "notes": notes})
+                       "prompt": text, "recipe": recipe, "notes": notes})
+    # Pass 1 supplies the budget only after the Inspector has compacted the slots.
+    budget = (ctx or {}).get("canvas")
+    if budget:
+        sources = [(s["n"], by_id[s["edit_source"]["ref"]]) for s in result if s.get("edit_source")]
+        film = P.edit_canvas(sources, budget)
+        if film:
+            result[0]["notes"].extend(film["notes"])
+            for s in result:
+                s["canvas"] = film
+                if film["match"]:
+                    s["states"] = {"size": {"on": False, "show": True, "rule": "R42",
+                                            "why": "Match Edit", "value": film["size"]}}
+                if film["size"]:
+                    s["recipe"]["size"] = [film["size"]["w"], film["size"]["h"]]
+    for s in result:
+        s["key"] = DP.take_key(s["recipe"])
     return result
 
 

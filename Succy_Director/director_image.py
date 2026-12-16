@@ -96,6 +96,11 @@ def brief(profile, project, scene, *, read, max_images, offset, send):
     for number, slot in enumerate(b["slots"], 1):
         slot["n"] = number
     lines = ["The selected references describe one composition. Only the active views support visible detail."] if refs else []
+    if source := scene.get("edit_source"):
+        handle = by_id[source["ref"]].get("tag", "")
+        lines.append(f"{source['tag']} is the source image to edit ({handle}). Use the Cast subjects to make only the changes "
+                     "requested by the story. Preserve everything else in the source, including its composition, "
+                     "framing, lighting and background wherever the request leaves them unchanged.")
     for slot in b["slots"]:
         name = slot["name"]
         person = next((c for c in active if c["name"] == name), None)
@@ -104,7 +109,7 @@ def brief(profile, project, scene, *, read, max_images, offset, send):
         about = ""
         if person:
             scoped = (person.get("scene_looks") or {}).get(L.canonical([p["id"] for p in photos]))
-            if roles[name] == "Background" and views:
+            if views:
                 scoped = L.views_text(views)
             about = L._about({**person, "look_note": scoped or (person.get("look_note") if photos else "")},
                              voice=False).strip()

@@ -7,6 +7,7 @@
 #    untagged(scene)       anchors / soundtrack (no tag)                 #
 #    timing(scene)         keep / render / drop, in frames and seconds   #
 #    snap_keep(scene, f)   the nearest keep the model can produce (D-693)#
+#    clip_window(scene, s) the seconds of a reference clip H3 reads      #
 #    prompt_format(scene)  base (3 fields) or full-ref (6), the system,  #
 #                          the alignment line (I2VA / FL2VA / L2VA)      #
 #    limits()              slots 9/3/3, 17k+5, the trained range         #
@@ -26,6 +27,7 @@ except ImportError:                         # pragma: no cover
 NAME = "MiniMax H3"
 CAPS = P.caps_of(NAME)
 resolve = P.resolve
+preflight = P.preflight
 VERSION = 16                                # D-529: voice references tied to their lines
 SYSTEMS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "systems")
 FORMATS = {
@@ -72,7 +74,8 @@ def limits(c=None):
 def refs(scene):
     """What goes to the core WITH a tag, in tag order: pictures, videos, then every <Audio N> by its number (a video's own
     sound is numbered before the standalone sounds, as the core does). -> [{tag, kind, role, ref, k, of?, upstream_n?}]
-    role: reference · first_frame · last_frame · anchor_first (seg n-1's last frame, R10) · carry · video_sound · voice ·
+    role: reference · first_frame · last_frame · anchor_first (seg n-1's last frame, R10) · carry · edit (the source video
+    the target edits) · video_sound · voice ·
     track (D-466: the Scene's own audio, reused 1:1, cut to the segment)."""
     pics, vids, auds = [], [], []
     for it in scene["refs"]:
@@ -81,7 +84,7 @@ def refs(scene):
             role = ("anchor_first" if it.get("anchor") else it["frame"]) if it.get("frame") else "reference"
             pics.append({**base, "role": role})
         elif it["kind"] == "video":
-            vids.append({**base, "role": "carry" if it.get("carry") else "reference",
+            vids.append({**base, **{k: it[k] for k in ("intent", "origin") if k in it}, "role": "carry" if it.get("carry") else "edit" if it.get("clip_role") == "edit" else "reference",
                          **({"upstream_n": it.get("upstream_n")} if it.get("carry") else {})})
             if it.get("sound_tag"):
                 auds.append({"tag": it["sound_tag"], "kind": "audio", "ref": it.get("ref"), "k": None,
@@ -115,7 +118,7 @@ def timing(scene):
     t, fps = scene["time"], core.const("FPS")
     return {"fps": fps, "keep": t["keep"], "render": t["render"], "drop": t["drop"], "keep_s": round(t["keep_s"], 4),
             "render_s": round(t["render_s"], 4), "drop_s": round(t["drop"] / fps, 4), "anchored": t["overlap"] > 0,
-            **({"tail_drop": int(t["tail_drop"])} if t.get("tail_drop") else {})}
+            **({"tail_drop": int(t["tail_drop"])} if t.get("tail_drop") else {}), **({"edit": True} if t.get("edit") else {})}
 
 
 def snap_keep(scene, target_keep_f, *, max_keep_f=None):
@@ -124,6 +127,8 @@ def snap_keep(scene, target_keep_f, *, max_keep_f=None):
     steps down by the grid, never below the smallest valid count. The Track snaps its cuts with it: the Collect lays the master
     over the frames, so a cut that is not on the grid would drift the whole film. — Succubus"""
     t, target = scene["time"], max(1, int(target_keep_f))
+    if t.get("edit"):                                     # D-749: the clip's own frames, wherever she cut the track
+        return t["keep"]
     if t.get("locked"):
         lo, hi, step, floor = core.trim_clip(target), core.align_frame_count(target), 17, 5
         keep = hi if lo < 5 or hi - target < target - lo else lo
@@ -135,6 +140,19 @@ def snap_keep(scene, target_keep_f, *, max_keep_f=None):
     if max_keep_f is not None and keep > max_keep_f:
         keep -= step * min(-(-(keep - int(max_keep_f)) // step), (keep - floor) // step)
     return keep
+
+
+def clip_window(scene, clip_s=None, edit=False):
+    """The seconds of a reference clip H3 really reads in this planned scene, from the clip's first frame (the Scene's ✨ looks
+    at exactly these). The core (nodes_minimax_h3 ReferenceToVideo) takes the clip at 24 fps, keeps at most the frames it
+    renders, then cuts down to 17k + 5. clip_s None = unknown length: as long as the render. 0.0 = under 5 frames (unusable).
+    edit = this clip is the scene's Edit source: all of it (D-749), never the frames held after its end.
+    She sees what H3 sees, not a frame more. — Succubus"""
+    if edit and scene["time"].get("edit"):
+        return scene["time"]["keep_s"]
+    fps, render = core.const("FPS"), int(scene["time"]["render"])
+    n = render if clip_s is None else min(render, int(round(float(clip_s) * fps)))
+    return core.trim_clip(n) / fps
 
 
 def _system(fmt):
@@ -168,6 +186,62 @@ def alignment_line(scene, last_shot=1):
     if task not in ALIGN:
         return ""
     return ALIGN[task].format(s=f"{timing(scene)['render_s']:.2f}", n=int(last_shot))
+
+
+EDIT_MARKS = re.compile(r"\s*:\s*(fully_copy|partially_copy|weak_reference|reference)\b\s*[-:–—]?\s*(.*)$", re.I)
+
+
+def reference_intent(scene, out):
+    """Use the relation inferred by the writer. A requested aspect without a relation is a transfer."""
+    for ref in scene.get("refs") or []:
+        if not ref.get("intent") or ref.get("clip_role") == "edit":
+            continue
+        tag = ref["tag"]
+        rows = str(out.get("retention_analysis") or "").splitlines()
+        mine = [x for x in rows if x.lstrip().startswith(tag)]
+        valid = next((x for x in mine if re.search(r":\s*" + P.VISUAL_RELATION, x, re.I)), None)
+        line = valid or f"{tag}: attribute_transfer - {ref['intent']}"
+        out = {**out, "retention_analysis": "\n".join([x for x in rows if x not in mine] + [line])}
+    return out
+
+
+def edit_source(scene, out):
+    """The Scene's Edit source clip, written as h3_full_ref.md says (2.3, 2.5, 3, 4): its definition, the summary's opening
+    sentence, its retention row (partially_preserved: the source is used and the requested change alters part of it) and, when
+    its sound reaches H3, that sound reused (a copy marker, so the [task] says audio reuse). -> out itself when the scene edits
+    nothing. Idempotent: a cached answer passes here again."""
+    src = next((i for i in scene.get("refs") or [] if i.get("kind") == "video" and i.get("clip_role") == "edit"), None)
+    if src is None or "summary" not in out:
+        return out
+    out, tag, snd = dict(out), src["tag"], src.get("sound_tag")
+
+    def own_row(text, tag, row):
+        rows = [ln for ln in str(text or "").splitlines() if ln.strip() and not ln.lstrip().startswith(tag)]
+        return "\n".join(rows + [row])
+
+    defs = own_row(out.get("subject_definitions"), tag, f"{tag} is the source video for the target video edit.")
+    if snd:
+        defs = own_row(defs, snd, f"{snd} is the synchronized audio track of {tag} and is reused in the target video.")
+    out["subject_definitions"] = defs
+    rows = str(out.get("retention_analysis") or "")
+    mine = next((ln for ln in rows.splitlines() if ln.lstrip().startswith(tag)), "")
+    why = re.sub(r"^.*?\b(?:fully_preserved|partially_preserved|attribute_transfer|weak_reference)\b\s*[-:–—]?\s*", "", mine).strip()
+    rows = own_row(rows, tag, f"{tag} (source video): partially_preserved - "
+                              + (why if why and why != mine.strip() else "the source recording is kept wherever the requested "
+                                                                          "change does not reach."))
+    if snd:
+        mark = next((EDIT_MARKS.match(ln[ln.index(snd) + len(snd):]) for ln in rows.splitlines() if ln.lstrip().startswith(snd)), None)
+        copy = mark.group(1).lower() if mark and mark.group(1).lower() in ("fully_copy", "partially_copy") else "partially_copy"
+        rows = own_row(rows, snd, f"{snd}: {copy} - " + (mark.group(2).strip() if mark and mark.group(2).strip() and copy == mark.group(1).lower()
+                                                         else f"the synchronized audio of {tag} is reused."))
+    out["retention_analysis"] = rows
+    opener = f"The target video is an edited version of {tag}."
+    summary = str(out["summary"])
+    if opener not in summary:
+        m = re.match(r"^(\s*\[[^\]]*\]\s*)", summary)
+        head = m.group(1) if m else ""
+        out["summary"] = f"{head.rstrip()} {opener} {summary[len(head):].lstrip()}".strip()
+    return out
 
 
 def bind_voices(brief, out):
@@ -556,6 +630,8 @@ def audio_dump(project, scene, text=""):
     import re as _re
     by_id = {c["id"]: c for c in project.get("cast") or []}
     st, t = scene.get("soundtrack") or {}, scene["time"]
+    paired = [{"video": it["tag"], "audio": it["sound_tag"]} for it in scene.get("refs") or []
+              if it.get("kind") == "video" and it.get("sound_tag")]
     rows, k = [], 0
     quiet = P.silent_voices(text, scene.get("refs") or []) if text and scene.get("mode") == "Reference" else []
     cut_voice = _voice_cut(project)
@@ -607,4 +683,6 @@ def audio_dump(project, scene, text=""):
     total = round(sum(float(r["cut_s"] if r.get("cut_s") is not None else r["len"]) for r in rows
                       if not r.get("left_out") and isinstance(r.get("cut_s") if r.get("cut_s") is not None else r["len"], (int, float))), 3)
     return {"n": scene["n"], "mode": scene.get("mode"), "attach": scene.get("attach"), "render_s": t["render_s"],
+            "video_audio": paired, "video_audio_count": len(paired),
+            "standalone_count": sum(not r.get("left_out") and r.get("cut_s") != 0 for r in rows),
             "drop_s": t.get("drop_s"), "audios": rows, "total_s": total, "over_budget": total > P.AUDIO_REF_MAX_S + 0.01, "prompt": said}

@@ -31,6 +31,11 @@ def actor(item):
     return bool(item) and item.get("kind") == "person" and item.get("subject_type", "Character") in ACTORS
 
 
+def video_subject(item):
+    """A Cast Subject whose active media is a single video clip (D-750)."""
+    return bool(item) and item.get("kind") == "person" and item.get("subject_type") == "Video"
+
+
 # ---------------------------------------------------------------- the project ------------------------------------------------
 def copy_project(project):
     """A deep copy of the project that SHARES the Audio Track's big arrays (waveform: a song of 4 min = ~90 MB a copy).
@@ -136,6 +141,36 @@ def ref_of(v):
     return uid, (int(k) if k.isdigit() else None)
 
 
+def video_aliases(refs, by_id):
+    """Public handles of the admitted clips, local to this scene. Audio has its own handle."""
+    out, audio = {}, {r["of"]: r["tag"] for r in refs if r.get("role") == "video_sound" and r.get("of")}
+    videos = [r for r in refs if r["kind"] == "video" and r.get("ref")]
+
+    def bind(alias, tag):
+        if alias in out:
+            alias += "_" + tag.strip("<>").replace(" ", "").lower()
+        while alias in out:
+            alias += "_"
+        out[alias] = tag
+
+    for r in videos:
+        item = by_id.get(r["ref"]) or {}
+        alias = item.get("video_alias") or item.get("tag")
+        if alias:
+            bind(alias.lower(), r["tag"])
+        if r.get("sound_tag"):
+            audio[r["tag"]] = r["sound_tag"]
+    for alias, tag in list(out.items()):
+        if tag in audio:
+            bind(alias + "_audio", audio[tag])
+    return out
+
+
+def clip_role(v):
+    """A video slot's role: "edit" = the source video the target edits, else "reference" (absent on every older slot)."""
+    return "edit" if isinstance(v, dict) and v.get("clip_role") == "edit" else "reference"
+
+
 def note(rule, level, field, text):
     return {"rule": rule, "level": level, "field": field, "text": text}
 
@@ -149,6 +184,10 @@ def media(item, k=None, by_id=None):
     if item is None:
         return None
     if item["kind"] == "person":
+        if video_subject(item):
+            clips = item.get("clips") or []
+            clp = by_id.get(clips[(k or 1) - 1]) if by_id and 0 < (k or 1) <= len(clips) else None
+            return media(clp, None, by_id)
         imgs = item.get("images") or []
         img = by_id.get(imgs[(k or 1) - 1]) if by_id and 0 < (k or 1) <= len(imgs) else None
         return media(img, None, by_id)
@@ -165,8 +204,10 @@ def bare(d):
 
 
 def files_of(item, by_id):
-    """The files on disk behind a Cast item (a person = her images' files)."""
+    """The files on disk behind a Cast item (a person = her images' files; a Video Subject = its active clip)."""
     if item["kind"] == "person":
+        if video_subject(item):
+            return [f for i in (item.get("clips") or [])[:1] for f in files_of(by_id.get(i) or {"kind": "?"}, by_id)]
         return [f for i in item.get("images") or [] for f in files_of(by_id.get(i) or {"kind": "?"}, by_id)]
     return [item["file"]] if item.get("file") else []
 

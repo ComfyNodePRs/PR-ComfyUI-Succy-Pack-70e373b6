@@ -214,7 +214,7 @@ def _label(project, v):
         return "?"
     item = next((c for c in project.get("cast") or [] if c.get("id") == r[0]), None) or {}
     name = item.get("name") or r[0]
-    return f"{name} 🖼{r[1]}" if r[1] is not None else str(item.get("tag") or name).lstrip("@")
+    return f"{name} 🖼{r[1]}" if r[1] is not None else str(item.get("video_alias") or item.get("tag") or name).lstrip("@")
 
 
 def _icon(field, project, v):
@@ -271,11 +271,11 @@ def _look(project, v, field):
     if num is None:                                 # the tile's number, as on the Scene's CAST: the file's own (…_image2 -> 2)
         m = re.search(r"(\d+)$", str(item.get("tag") or item.get("id") or ""))
         num = int(m.group(1)) if m else None
-    return {"owner": who or _owner(project, item), "kind": kind, "tag": str(item.get("tag") or "").lstrip("@"), "n": num,
+    return {"owner": who or _owner(project, item), "kind": kind, "tag": str(item.get("video_alias") or item.get("tag") or "").lstrip("@"), "n": num,
             "thumb": base if kind == "image" and THUMB_NAME.match(base) else ""}
 
 
-def media_of(project, values):
+def media_of(project, values, states=None, plan=None):
     """One scene's media as the Inspector's squares: [{key, field, label, icon}] in H3's order. key = field=ref (an id that
     survives a new Director Run: another file in that slot is another key, so an old 'off' never hits it)."""
     out = []
@@ -302,6 +302,34 @@ def media_of(project, values):
     if isinstance(st, dict) and st.get("ref"):
         out.append({"key": f"soundtrack={st['ref']}", "field": "soundtrack", "label": _label(project, st["ref"]) + " (audio)", "icon": "🔊",
                     **_look(project, st["ref"], "soundtrack")})
+    for row in out:
+        field = row["field"]
+        if field.startswith("pic") and _item(project, values[field])[0].get("image_role") == "edit":
+            row["image_role"] = "edit"
+        if field.startswith("vid"):
+            v = values[field]
+            slot = v if isinstance(v, dict) else {}
+            item, _ = _item(project, v)
+            ref = _ref_str(v)
+            # A disabled slot can slide after exclusions. Match sound and role by media identity.
+            active = next((r for r in (plan or {}).get("refs", []) if r.get("ref") == ref and r["kind"] == "video"), {})
+            row.update(clip_role=DP.clip_role(v), sound=bool(active.get("sound_tag")))
+            if row["clip_role"] == "reference" and slot.get("intent"):
+                row["intent"] = slot["intent"]
+            current = next((k for k, val in (plan or {}).get("values", {}).items()
+                            if k.startswith("vid") and val and _ref_str(val) == ref), field)
+            reason = ((states or {}).get(current + ":sound") or {}).get("why")
+            if item.get("has_sound") is False or str(item.get("file", "")).lower().endswith(".gif"):
+                reason = "No audio stream in this clip"
+            elif not row["sound"] and slot.get("sound", True) and (plan or {}).get("effective", {}).get("sync"):
+                reason = reason or "Sync owns the audio"
+            if reason:
+                row["sound_why"] = reason
+        key = "refs" if field.startswith(SLOT_PRE) else field
+        state = (states or {}).get("snd" if field.startswith("snd") else field) or (states or {}).get(key)
+        if state and (not state["on"] or not state["show"]):
+            row["disabled"] = True
+            row["why"] = state["why"] or "Only active in First / Last mode."
     return out
 
 
@@ -373,7 +401,7 @@ def inspect(wire, edits, *, prof_mod, resolve, writer=None, server_of=None, cach
                            "not applied. Click the photo to switch it off again."]
         rows[n] = {"n": n, "node": str(sc.get("node_id") or ""), "source": sc.get("source") or (s0["values"].get("prompt_source") or "Text"),
                    "director": director, "prompt": director, "by": "director", "warnings": warn,
-                   "media": media_of(project, s0["values"]), "off": list((e or {}).get("off") or [])}
+                   "media": media_of(project, s0["values"], s0.get("states"), s0), "off": list((e or {}).get("off") or [])}
     if not todo:
         return wire, {"scenes": [rows[n] for n in sorted(rows)], "calls": 0, "edited": []}
     out_wire = {**wire, "project": DP.copy_project(project), "prompts": list(prompts0)}
@@ -382,7 +410,23 @@ def inspect(wire, edits, *, prof_mod, resolve, writer=None, server_of=None, cach
     resolved = resolve(project)
     for n in sorted(todo):                              # (1) media off, each scene on its own
         if todo[n]["off"]:
-            switch_off(p, n, todo[n]["off"], resolved)
+            changed = switch_off(p, n, todo[n]["off"], resolved)
+            eid = (plan0[n - 1].get("effective") or {}).get("edit_id")
+            if eid and any(f.startswith("vid") for f in changed) and n <= len(chain):
+                import director_scene as S
+                sc = chain[n - 1]
+                if not any(DP.clip_role(v.get("value")) == "edit" for k, v in segs[n - 1]["fields"].items() if k.startswith("vid")):
+                    # Removing the Edit restores the original time controls, including Fit at this position.
+                    vals = resolve(p)[n - 1]["values"]
+                    remaining = {_ref_str(v) for k, v in vals.items() if k.startswith("vid") and v}
+                    rest = [m for m in sc.get("media", []) if m["kind"] != "clip" or S.media_id(n, m) in remaining]
+                    # Re-evaluate Auto with the remaining Cast references, even if the only Subject was the Edit.
+                    refs = any(v for k, v in vals.items() if k.startswith(("pic", "snd", "vid")) or k == "voice")
+                    restored, _ = S.resolve_scene({**sc, "media": rest}, n=n, context={"cast_refs": refs})
+                    DP.set_own(segs[n - 1], "duration", restored["duration"])
+                    DP.set_own(segs[n - 1], "mode", restored["preflight"]["field_mode"])
+                    out_wire["scenes"] = list(out_wire["scenes"])
+                    out_wire["scenes"][n - 1] = restored
             resolved = resolve(p)
     calls, llm_text = 0, {}
     for n in sorted(todo):                              # (2) her word on the text: Manual = a Text scene (the Director's 🔒), LLM = the writer
@@ -411,6 +455,8 @@ def inspect(wire, edits, *, prof_mod, resolve, writer=None, server_of=None, cach
     plan = prof_mod.scenes(p, {"exists": lambda f: True})
     for s in plan:                                      # (3) the prompts as the Run will read them (director_run.direct, step 6)
         n = s["n"]
+        # Keep the original squares, including switched-off media, with the new plan's compatibility.
+        rows[n]["media"] = media_of(project, plan0[n - 1]["values"], s.get("states"), s)
         if n not in todo:
             continue
         row = rows[n]

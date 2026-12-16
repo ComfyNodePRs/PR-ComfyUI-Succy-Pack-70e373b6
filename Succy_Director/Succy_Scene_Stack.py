@@ -62,7 +62,7 @@ class Succy_Scene_Stack:
         if skipped:
             notes.append(f"Skipped (OFF in stack): {', '.join(skipped)}.")
         scenes = out["scenes"]
-        total_s = round(sum(float(sc.get("duration") or 0) for sc in scenes), 3)
+        total_s = round(sum(float(sc["preflight"]["effective"]["duration"]) for sc in scenes), 3)
         rep = {
             "active": len(active_wires),
             "off": len(skipped),

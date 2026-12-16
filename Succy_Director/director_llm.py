@@ -34,7 +34,7 @@ from types import SimpleNamespace
 
 import director_protocol as proto
 import director_structured as structured
-from director_project import ACTORS, actor
+from director_project import ACTORS, actor, video_subject, video_aliases
 from _succy_common import say   # D-699: chatter only with Console talk on
 
 
@@ -842,17 +842,119 @@ def image_part(path, max_side=1024, max_mp=None):
     return {"type": "image_url", "image_url": {"url": f"data:{mime};base64," + base64.b64encode(data).decode("ascii")}}
 
 
-def video_frames(path, count, start_s=0.0, end_s=None, max_side=768, ends=False, max_mp=0.0):
+def _gif_rgb(im):
+    """Composite a GIF frame (palette / transparency) onto black and return RGB PIL.Image."""
+    from PIL import Image
+    rgba = im.convert("RGBA")
+    bg = Image.new("RGBA", rgba.size, (0, 0, 0, 255))
+    return Image.alpha_composite(bg, rgba).convert("RGB")
+
+
+def _video_frames_gif(path, count, start_s=0.0, end_s=None, max_side=768, ends=False, max_mp=0.0, at=None):
+    """Decode animated GIF frames sequentially (preserving disposal/delta state) -> [image parts]."""
+    try:
+        from PIL import Image
+    except Exception:
+        return []
+    try:
+        with Image.open(path) as im:
+            n_frames = int(getattr(im, "n_frames", 1) or 1)
+            if at is not None:
+                want = sorted(float(x) for x in at)
+                out, last_part, t = [], None, 0.0
+                for i in range(n_frames):
+                    im.seek(i)
+                    im.load()
+                    ms = im.info.get("duration", 0)
+                    d = (float(ms) / 1000.0) if (ms and float(ms) > 0) else 0.1
+                    t1 = t + d
+                    cur_part = None
+                    while len(out) < len(want) and want[len(out)] < t1 - 1e-6:
+                        if cur_part is None:
+                            cur_part = pil_part(_gif_rgb(im), max_side, max_mp)
+                        out.append(cur_part)
+                    if cur_part is not None:
+                        last_part = cur_part
+                    elif len(out) < len(want) or i == n_frames - 1:
+                        last_part = pil_part(_gif_rgb(im), max_side, max_mp)
+                    t = t1
+                    if len(out) >= len(want):
+                        break
+                while last_part is not None and len(out) < len(want):
+                    out.append(last_part)
+                return out
+            d_list = []
+            for i in range(n_frames):
+                im.seek(i)
+                ms = im.info.get("duration", 0)
+                d_list.append((float(ms) / 1000.0) if (ms and float(ms) > 0) else 0.1)
+            dur = sum(d_list)
+            end = min(end_s if end_s is not None else dur, dur or end_s or 0)
+            if count <= 0 or end <= start_s:
+                return []
+            if ends:
+                step = dur / float(n_frames) if n_frames else 0.0
+                want = spread_times(count, start_s, max(start_s, end - step))
+            else:
+                want = [start_s + (end - start_s) * (i + 0.5) / count for i in range(count)]
+        with Image.open(path) as im:
+            out, last_part, t, idx = [], None, 0.0, 0
+            for i, d in enumerate(d_list):
+                im.seek(i)
+                im.load()
+                t1 = t + d
+                cur_part = None
+                while idx < len(want) and want[idx] < t1 - 1e-6:
+                    if cur_part is None:
+                        cur_part = pil_part(_gif_rgb(im), max_side, max_mp)
+                    out.append(cur_part)
+                    idx += 1
+                if cur_part is not None:
+                    last_part = cur_part
+                elif idx < len(want) or i == len(d_list) - 1:
+                    last_part = pil_part(_gif_rgb(im), max_side, max_mp)
+                t = t1
+                if idx >= len(want):
+                    break
+            while last_part is not None and len(out) < len(want):
+                out.append(last_part)
+            return out
+    except Exception:
+        return []
+
+
+def video_frames(path, count, start_s=0.0, end_s=None, max_side=768, ends=False, max_mp=0.0, at=None):
     """count frames spread over start_s..end_s of a clip -> [image parts]. ends=False: the middles of count equal slices (the
     Director); ends=True: first and last included, evenly in between, 1 = the middle one (the classic node, D-406). `path`
     may be a file-like (a ComfyUI VIDEO's stream). Frames are decoded in order and dropped at once: never the whole clip in
-    RAM. [] without PyAV / PIL or when it cannot be read."""
+    RAM. [] without PyAV / PIL or when it cannot be read.
+    at = the file's own seconds to take, growing (the Scene's ✨ of a clip tells the VLM these moments): count / ends unused,
+    one part per moment, the clip's last frame for a moment past its end."""
+    if isinstance(path, str) and path.lower().endswith(".gif"):
+        return _video_frames_gif(path, count, start_s=start_s, end_s=end_s, max_side=max_side, ends=ends, max_mp=max_mp, at=at)
     try:
         import av
         from PIL import Image  # noqa: F401
     except Exception:
         return []
     out, last = [], None
+    if at is not None:
+        want = sorted(float(x) for x in at)
+        try:
+            with av.open(path) as c:
+                for fr in c.decode(video=0):
+                    if fr.time is None:
+                        continue
+                    last = fr
+                    while len(out) < len(want) and fr.time + 1e-6 >= want[len(out)]:
+                        out.append(pil_part(fr.to_image(), max_side, max_mp))
+                    if len(out) >= len(want):
+                        break
+                while last is not None and len(out) < len(want):            # moments past the last frame: that frame
+                    out.append(pil_part(last.to_image(), max_side, max_mp))
+        except Exception:
+            return []
+        return out
     try:
         with av.open(path) as c:
             st = c.streams.video[0]
@@ -1363,12 +1465,13 @@ def brief(profile, project, scene, *, hears=False, read=None, max_images=12, off
         return it.get("name") or "?"
 
     def lit(c):
-        """D-743: a Background with 2+ photos, each described alone: its look = the views of the photos THIS scene sends."""
-        n = len(c.get("images") or []) + len(c.get("images_off") or [])
-        k = [int(r.get("k") or 1) for r in pics if r.get("ref") == c.get("id")]
-        its = [by_id.get(c["images"][x - 1]) or {} for x in k if 0 < x <= len(c.get("images") or [])]
-        if c.get("subject_type") != "Background" or n < 2 or not any((by_id.get(i) or {}).get("view") for i in c["images"]):
+        """D-743 / D-765: any Subject with 2+ photos in Each photo (`view`s): its look = the views of the photos THIS scene sends."""
+        imgs = c.get("images") or []
+        n = len(imgs) + len(c.get("images_off") or [])
+        if n < 2 or not any((by_id.get(i) or {}).get("view") for i in imgs):
             return None
+        k = [int(r.get("k") or 1) for r in pics if r.get("ref") == c.get("id")]
+        its = [by_id.get(imgs[x - 1]) or {} for x in k if 0 < x <= len(imgs)]
         return views_text([it for it in its if it.get("view")])
 
     bound = image_binds(_request_of(scene), [nm for _, nm, _ in spk], _at_tags(refs, by_id))      # D-651
@@ -1428,6 +1531,8 @@ def brief(profile, project, scene, *, hears=False, read=None, max_images=12, off
                          f"under CONTINUITY). Continuation source: \"Continue seamlessly from {tag}\".")
             continue
         it = by_id.get(r.get("ref")) or {}
+        if it.get("video_alias"):
+            media.append([_hash_of(it, None, by_id), it.get("in_s"), it.get("out_s"), r["role"]])
         path = read(it.get("file"))
         want = min(4, budget)
         frames = video_frames(path, want, float(it.get("in_s") or 0.0), it.get("out_s")) if (path and want > 0) else []
@@ -1436,11 +1541,14 @@ def brief(profile, project, scene, *, hears=False, read=None, max_images=12, off
             img_n += len(frames)
             budget -= len(frames)
             parts.extend(frames)
-            media.append(_hash_of(it, None, by_id))
+            if not it.get("video_alias"):
+                media.append(_hash_of(it, None, by_id))
             span = f"Images {a}-{img_n}" if len(frames) > 1 else f"Image {a}"
-            lines.append(f"{span} = {tag}: \"{it.get('name', '?')}\" (clip, {len(frames)} frames spread over it){_desc(it)}.")
+            lines.append(f"{span} = {tag}: \"{it.get('name', '?')}\" (clip, {len(frames)} frames spread over it){_desc(it)}."
+                         + (EDIT_SOURCE if r["role"] == "edit" else ""))
         else:
-            lines.append(f"{tag}: \"{it.get('name', '?')}\" (clip; frames not attached here){_desc(it)}.")
+            lines.append(f"{tag}: \"{it.get('name', '?')}\" (clip; frames not attached here){_desc(it)}."
+                         + (EDIT_SOURCE if r["role"] == "edit" else ""))
 
     track_times = []
     for r in auds:
@@ -1584,10 +1692,15 @@ def brief(profile, project, scene, *, hears=False, read=None, max_images=12, off
                             "Nothing is known of how it sounds: invent no detail of it and no sound against it; non_diegetic_music "
                             "only says that the scene's own track plays, never N/A"))
     ro = []
-    for x in seg.get("read") or []:                                       # D-466: 📖 LLM only on the Scene's row
+    reads = [x for x in seg.get("read") or [] if not ((scene.get("effective") or {}).get("edit_sound")      # R45: no other sound
+                                                      and (by_id.get(x.get("ref")) or {}).get("kind") == "sound")]
+    for x in reads:                                                       # D-466: 📖 LLM only on the Scene's row
         it = by_id.get(x.get("ref")) or {}
         what = ("the scene's audio" if x.get("role") == "soundtrack" else str(x.get("role") or "file"))
-        ro.append(f"\"{it.get('name', '?')}\" ({what}){_desc(it)}")
+        if it.get("video_alias"):
+            it = {**it, "name": it["video_alias"], "tag": "", "seen": it.get("scene_seen", {}).get(str(scene["n"]), it.get("seen"))}
+            what = "video"
+        ro.append(f"\"{it.get('name', '?')}\" ({what}){_desc(it)}" + (f" — take from it: {x['intent']}" if x.get("intent") else ""))
     for u in untagged:
         if u["role"] == "soundtrack_read":
             it = by_id.get(u.get("ref")) or {}
@@ -1631,7 +1744,7 @@ def brief(profile, project, scene, *, hears=False, read=None, max_images=12, off
                   "at_tags": at_tags, "picture_notes": picture_notes, "picture_state": picture_state,
                   "voices": voices, "bare": bare, "sounds": sounds,
                   "props": {by_id[x]["name"]: by_id[x]["subject_type"] for x in seg.get("who") or []
-                            if by_id.get(x, {}).get("kind") == "person" and not actor(by_id[x]) and by_id[x].get("name")},
+                            if by_id.get(x, {}).get("kind") == "person" and not actor(by_id[x]) and not video_subject(by_id[x]) and by_id[x].get("name")},
                   "person_notes": {str(c.get("name") or "").lower(): _about(
                                        c if lit(c) is None else {**c, "look_note": lit(c)}, visual=c.get("id") in sent_of,
                                        voice=any(v.get("who") == c.get("name") for v in voices + sounds)) for c in by_id.values()
@@ -1728,7 +1841,13 @@ def brief(profile, project, scene, *, hears=False, read=None, max_images=12, off
     for r in vids:
         alias = next((a for a, tag in slot_basis["at_tags"].items() if tag == r["tag"]), "")
         if alias:
-            lines.append(f"{alias}: {('continuation source' if r['role'] == 'carry' else 'video reference')}{_desc(by_id.get(r.get('ref')))}.")
+            clip = by_id.get(r.get("ref")) or {}
+            if clip.get("video_alias"):
+                clip = {**clip, "tag": "", "seen": clip.get("scene_seen", {}).get(str(scene["n"]), clip.get("seen"))}
+            lines.append(f"{alias}: {({'carry': 'continuation source', 'edit': 'source video of the edit'}).get(r['role'], 'video reference')}{_desc(clip)}.")
+            if r.get("intent"):
+                lines.append(f"What to take from {alias}: {r['intent']}\nExpress this relationship in the shot and in "
+                             f"retention_analysis for {alias}. Match how the requested aspect relates to the target.")
     windows = []                                    # her copied effects with the second the code gave each
     for w in scene.get("fx_windows") or []:
         item = by_id.get(w.get("ref")) or {}
@@ -1749,6 +1868,9 @@ def brief(profile, project, scene, *, hears=False, read=None, max_images=12, off
         elif alias and r.get("ref") in sound_of:        # D-740: the sound of an outfit, a prop, a place
             lines.append(f"{alias}: the sound/ambience of @{sound_of[r['ref']]['name']}{_desc(by_id.get(r.get('ref')))}: a reference "
                          "for how it sounds, never a voice and never copied (reference in retention_analysis).")
+        elif alias and r["role"] == "video_sound":      # D-760: public alias of the source clip, never its internal tag or visual Seen:
+            src_alias = next((a for a, tag in slot_basis["at_tags"].items() if tag == r.get("of")), "")
+            lines.append(f"{alias}: synchronized audio track of {src_alias}." if src_alias else f"{alias}: synchronized audio track.")
         elif alias and r["role"] not in ("voice", "track"):
             lines.append(f"{alias}: sound reference{_desc(by_id.get(r.get('ref')))}.")
     for w in windows:
@@ -1782,12 +1904,14 @@ def brief(profile, project, scene, *, hears=False, read=None, max_images=12, off
 
     vis_end = _visible_end_s(t)
     tl = [f"TIMING (computed, do not change):",
+          f"Target video length: {t['keep_s']:.2f} s ({t['keep']} frames at {t['fps']} fps), the whole source recording."
+          if t.get("edit") else
           f"Target video length: {t['render_s']:.2f} s ({t['render']} frames at {t['fps']} fps; {t['keep_s']:.2f} s kept"
           + (", anchored to the scene before" if t.get("anchored") else "") + ")."]
     if t["drop"]:
         tl.append(f"The first {t['drop_s']:.2f} s continue the previous scene and will be cut: start new action at "
                   f"{_mmss(t['drop_s'])} or later.")
-    if t.get("tail_drop") and t.get("fps"):
+    if t.get("tail_drop") and t.get("fps") and not t.get("edit"):      # D-749: an Edit's held frames are not the writer's business
         tl.append(f"The last {t['tail_drop'] / t['fps']:.2f} s are trimmed before the next relay: finish all actions and spoken lines by {_mmss(vis_end)}.")
     tl.append(f"Shots: write [Shot 1] with no time; every later [Shot N] At MM:SS.mmm only at times inside "
               f"{_mmss(t['drop_s'])}-{_mmss(vis_end)}, growing.")
@@ -1806,7 +1930,11 @@ def brief(profile, project, scene, *, hears=False, read=None, max_images=12, off
     frames = (any(v in ("first_frame", "last_frame", "anchor_first") for v in tags.values())
               or any(u["role"] == "anchor" for u in untagged))
     # D-658: only a Carry clip sends a source video; a relay or a last frame is no "video continuation"
-    task = ("video continuation" if carry else "reference generation") + (" + keyframe completion" if frames else "")
+    # an Edit source clip: the target IS that recording changed; the Cast's photos sent with it guide the change
+    edit = any(r["role"] == "edit" for r in vids)
+    cast_photos = any(r["role"] == "reference" and (by_id.get(r.get("ref")) or {}).get("kind") == "person" for r in pics)
+    task = (("video editing" + (" + reference generation" if cast_photos else "")) if edit else
+            "video continuation" if carry else "reference generation") + (" + keyframe completion" if frames else "")
     if att and scene["n"] > 1:
         # D-464 (her 13/11: scene 2 on Latent relay redid scene 1's shot, its line and its music): ask "do we continue it?"
         tl.append(f"ATTACHED TO SCENE {scene['n'] - 1} ({att}): this video goes on from the very end of scene {scene['n'] - 1}. "
@@ -1898,7 +2026,7 @@ def brief(profile, project, scene, *, hears=False, read=None, max_images=12, off
     if protocol:
         fl.append(proto.STYLE_FORMAT_NOTE)
         if any(slot["kind"] == "person" for slot in slots):
-            fl.append(proto.HOLD_PROMPT)
+            fl.append(proto.HOLD_PROMPT + (" " + EDIT_HOLD if edit else ""))
     if voices and getattr(profile, "VOICE_LINES", None):
         fl.append("Do not define voice references; the code adds each voice reference and its timbre rules.")
     trk = next((r for r in auds if r["role"] == "track"), None)
@@ -1919,6 +2047,10 @@ def brief(profile, project, scene, *, hears=False, read=None, max_images=12, off
         fl.append(f"detailed_description: {fmt['words'][0]}-{fmt['words'][1]} words.")
     if any(r["role"] == "carry" for r in vids):
         fl.append("The summary must say [video continuation] and the text must continue seamlessly from the carried video.")
+    edit_src = next((r for r in vids if r["role"] == "edit"), None)
+    if edit_src:
+        fl.append(EDIT_RULE + " " + EDIT_VOICE_RULE + (" " + EDIT_SOUND_RULE if any(r["role"] == "video_sound" and r.get("of") == edit_src["tag"]
+                                                             for r in auds) else ""))
     raw_request = _request_of(scene)
     places = ambient_places(at_tags)                                  # D-542: `#place [..]` first: never a person, never a line
     ambient = ambient_acts(raw_request, places)
@@ -1986,7 +2118,7 @@ def brief(profile, project, scene, *, hears=False, read=None, max_images=12, off
                            for c in by_id.values() if c.get("kind") in ("image", "video", "sound", "audio")
                            and str(c.get("tag") or "").startswith("@")],
             "read_only_tags": [str((by_id.get(x.get("ref")) or {}).get("tag") or "").lower()
-                               for x in seg.get("read") or []],
+                               for x in reads],
             "absent": [c["name"] for c in by_id.values() if actor(c)
                        and c.get("name") not in {slot["name"] for slot in slots if slot["kind"] == "person"}],
             "bare": bare, "pic_count": pic_count,
@@ -2129,7 +2261,8 @@ def continuity(prev_text, next_request="", attached=False, absent=None, present=
 QUOTED = re.compile(r"\"[^\"\n]*\"|“[^”\n]*”|«[^»\n]*»|„[^“”\n]*[“”]")
 
 
-def film_note(n, m, next_scene=None, people=(), attached=False, *, protocol=False, has_returning=False, has_unmentioned=False):
+def film_note(n, m, next_scene=None, people=(), attached=False, *, protocol=False, has_returning=False, has_unmentioned=False,
+              edit=False):
     """Film position and current-scene staging guidance. No future scene contents enter this context. D-598: a joined scene
     is never asked to invent places (the carried frames show them)."""
     where = f"FILM: Scene {n} of {m}."
@@ -2143,9 +2276,11 @@ def film_note(n, m, next_scene=None, people=(), attached=False, *, protocol=Fals
               "move anybody to the other side until a cut or a camera turning around them changes the view), where the camera is, what is behind them; " if attached else
               "the set in 3D before you write: where each person stands (left / right, near / far, facing whom), where the "
               "camera is, what is behind them; ")
-           + "the current REQUEST decides what happens and how this scene ends. "
-           "Actions, moods, gestures and lines come ONLY from THIS scene's REQUEST. "
-           "Something known from another scene but not sent here (a place, prop or voice) is written in words, never as a reference.")
+           + ("the source recording decides what happens and how this scene ends, changed only where the current REQUEST asks. "
+              "Actions, moods and gestures come from the source recording, changed only where THIS scene's REQUEST asks. " if edit else
+              "the current REQUEST decides what happens and how this scene ends. "
+              "Actions, moods, gestures and lines come ONLY from THIS scene's REQUEST. ")
+           + "Something known from another scene but not sent here (a place, prop or voice) is written in words, never as a reference.")
     if protocol and attached:
         how += (" If the previous scene widened or tightened its framing, start from that final shot scale; "
                 "never claim the camera is already closer or wider than the carried frames (use an explicit zoom or camera move instead).")
@@ -2157,7 +2292,11 @@ def film_note(n, m, next_scene=None, people=(), attached=False, *, protocol=Fals
         how += (" The camera sees only what has a free line of sight from where it stands now: what a body or a surface covers "
                 "stays unseen until the camera moves or the subject turns and uncovers it.")
     out.append(how)
-    if protocol:
+    if edit:                             # D-749: a set picture of a recording says what was seen of it, never more
+        out.append("Before the fields, write `stage:` with 2-3 short lines: who stands where (by @Name: left / right) and the camera "
+                   "framing, through the scene and at its end, as observed in the source recording and as the REQUEST changes them. What "
+                   "was not observed is left to the source recording: never write it as still or absent.")
+    elif protocol:
         out.append("Before the fields, write `stage:` with 2-3 short lines: who stands where (by @Name: left / right) and the FINAL "
                    "camera framing/scale at the end of this scene"
                    + (" (continuing the previous scene's final framing unless this scene changes it)" if attached else "")
@@ -2309,8 +2448,12 @@ def _at_tags(refs, by_id):
             alias += "_" + suffix.group(1).lower() + suffix.group(2)
         out[alias] = label
 
+    video_names = {tag: alias for alias, tag in video_aliases(refs, by_id).items()}
     for r in refs:
         if r.get("role") == "video_sound":
+            continue
+        if r["tag"] in video_names:
+            put(video_names[r["tag"]], r["tag"])
             continue
         it = by_id.get(r.get("ref")) or {}
         if it.get("kind") == "person" and r["kind"] == "image":
@@ -2330,6 +2473,9 @@ def _at_tags(refs, by_id):
             put(tag, r["tag"])
     for r in refs:
         if r.get("role") == "video_sound":
+            if r["tag"] in video_names:
+                put(video_names[r["tag"]], r["tag"])
+                continue
             source = next((alias for alias, label in out.items() if label == r.get("of")), None)
             if source:
                 put(source + "_audio", r["tag"])
@@ -3844,6 +3990,27 @@ def track_marker(b, got):
 
 
 SOUND_WHY = "the sound/ambience of its subject follows {tag} without copying the original signal."   # D-740
+# The Scene's Edit source clip (Astra 14/12, sec. 7.4): the writer is told the principle, the code writes the edit's lines
+EDIT_SOURCE = " It is the SOURCE VIDEO of this scene: the target video is this recording, edited as the REQUEST asks."
+EDIT_RULE = ("The source recording establishes the physical and temporal state of the scene, and the REQUEST alone decides what "
+             "changes in it. Whatever the REQUEST replaces takes the place of the original throughout its visible trajectory: it "
+             "occupies the original's evolving position and takes part in the same physical relationships, with the visible "
+             "consequences adapted to its own form. Whatever the REQUEST leaves untouched, visible text included, continues exactly "
+             "as in the source recording, with its own causal continuity. Use the supplied observations as evidence and respect the "
+             "uncertainty of information that was not observed. Anything the change removes is absent from the target video, so "
+             "it is not one of its subjects. Whatever the REQUEST replaces takes only its identity from the references: the light, the "
+             "colour and the rendering of the image are those of the source recording, and the text says how that light falls on "
+             "it. The light and the background of the reference photos never enter the target video. Movement, performance and "
+             "camera belong to the source recording for its whole duration: the text describes what was observed of them and "
+             "refers to the source recording for the rest, and it never declares still or absent what was not observed to be so.")
+# D-749: the same principle where the writer pictures the scene (`hold:`)
+EDIT_HOLD = ("In this scene the final state is the one observed in the source recording, as the REQUEST changes it: write what was "
+             "observed, and leave out what was not.")
+# always with an Edit source: what is heard comes from the recording or the REQUEST, never from who could speak
+EDIT_VOICE_RULE = ("Voices, spoken lines and music exist in the target video only where the source recording contains them or where "
+                   "the REQUEST asks for them; a cast member having a voice reference is no reason for anyone to speak.")
+# only when the clip's own sound reaches the video model
+EDIT_SOUND_RULE = "The source recording's own sound is reused as the sound of the target video."
 
 
 def audio_lines(b, got):
@@ -4687,7 +4854,15 @@ def drop_refs(seg, project, dropped):
 
 
 def final(profile, scene, got, fields):
-    """The prompt H3 reads: the alignment line (code) + a blank line + the fields, in order."""
+    """The prompt H3 reads: the alignment line (code) + a blank line + the fields, in order. A profile that compiles an edit of a
+    source video (h3_profile.edit_source) writes its lines here, on every road (fresh, structured, cached); the audio types of
+    the [task] follow its markers."""
+    if hasattr(profile, "reference_intent"):
+        got = profile.reference_intent(scene, got)
+    edit = getattr(profile, "edit_source", None)
+    if edit:
+        done = edit(scene, got)
+        got = got if done is got else audio_tasks(done)
     shots = [int(m.group(1)) for m in SHOT.finditer("\n".join(got.get(f, "") for f in fields))]
     line = profile.alignment_line(scene, last_shot=max(shots) if shots else 1)
     body = "\n\n".join((f"{f}:\n{got[f]}" if "\n" in got.get(f, "") else f"{f}: {got.get(f, '')}") for f in fields)
@@ -5818,6 +5993,9 @@ def write(profile, project, server, model, *, system=SYSTEM_AUTO, system_text=""
                               bg_changed=bg_changed(s))
         return continuity(visual_source(s), "", attached=joined(s), bg_changed=bg_changed(s))
 
+    def edits(s):
+        return any(r.get("clip_role") == "edit" for r in s["refs"])
+
     def cont_of(s, proto_block="", proto_info=None):
         if proto_on:
             act = active_of(s)
@@ -5834,7 +6012,7 @@ def write(profile, project, server, model, *, system=SYSTEM_AUTO, system_text=""
             info = proto_info or {}
             film = film_note(s["n"], len(scenes), people=people, attached=joined(s),
                              protocol=True, has_returning=bool(info.get("returning")),
-                             has_unmentioned=bool(info.get("unmentioned")))
+                             has_unmentioned=bool(info.get("unmentioned")), edit=edits(s))
             return (cont + "\n\n" + film) if cont else film
         cont = extract(s)
         fact = stage_fact(s["n"] - 1, prev_stage(s), people) if joined(s) else ""
@@ -5843,7 +6021,7 @@ def write(profile, project, server, model, *, system=SYSTEM_AUTO, system_text=""
         ffact = framing_fact(s["n"] - 1, prev_stage(s)) if joined(s) else ""
         if ffact:
             cont = (cont + "\n" if cont else "") + ffact
-        film = film_note(s["n"], len(scenes), people=people, attached=joined(s))
+        film = film_note(s["n"], len(scenes), people=people, attached=joined(s), edit=edits(s))
         return (cont + "\n\n" + film) if cont else film
 
     eng_set = settings_of(server)                        # D-436: her seed / sampling: changed = written again (her way to ask anew)
@@ -5919,6 +6097,7 @@ def write(profile, project, server, model, *, system=SYSTEM_AUTO, system_text=""
                 prev_has_style=prev_has_style,
                 is_sync=bool((b.get("track") or {}).get("sing")),
                 skip_carried=prev_was_ping_pong(s),
+                is_edit=edits(s),
             )
             b["reenter"] = proto_info.get("reenter_sides") or {}
         cont = cont_of(s, proto_block, proto_info)

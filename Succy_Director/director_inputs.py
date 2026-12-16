@@ -20,13 +20,14 @@ def stamp(prompt):
     for director in directors:
         inputs = director.get("inputs") or {}
         options = inputs.get("options", {})
+        wired = isinstance(inputs.get("family"), (tuple, list))     # D-752: known only at the Run, so nothing is switched off
         try:
             options = json.loads(options) if isinstance(options, str) else options
         except ValueError:
             options = {}
         family = options.get("family") if isinstance(options, dict) else None
         caps = caps_of(family)
-        seen = timed if caps.get("time", True) else visual
+        seen = timed if wired or caps.get("time", True) else visual
         todo = [inputs.get("cast"), inputs.get("scenes")]
         while todo:
             link = todo.pop()
@@ -79,6 +80,9 @@ def visual_options(kind, options):
         key = "refs_items"
     elif kind == "Succy_Subject":
         visible, key = dict(options), "items"
+        if options.get("subject_type") == "Video":
+            visible[key] = []
+            return visible
     else:
         return options
     visible[key] = [r for r in options.get(key) or [] if isinstance(r, dict) and r.get("kind") == "image"]

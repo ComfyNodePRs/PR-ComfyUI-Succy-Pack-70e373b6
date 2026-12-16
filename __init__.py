@@ -147,6 +147,13 @@ NODES = {
         "display":  "Succy - 💋LLM",
         "category": "Succy Pack",
     },
+    "Succy_Console": {
+        "folder":   "Succy_Console",
+        "py_file":  "Succy_Console.py",
+        "class":    "Succy_Console",
+        "display":  "Succy - 🖥️Console",
+        "category": "Succy Pack",
+    },
     "Succy_Subject": {
         "folder":   "Succy_Director",
         "py_file":  "Succy_Character.py",
