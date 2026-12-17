@@ -26,7 +26,7 @@ def scenes(wire, canvas=None):
         raise RuntimeError("Scene Bridge: wire the Director's run with at least one scene.")
     prompts = wire.get("prompts") or []
     result, unwritten = [], []
-    plans = profile.scenes(project, {"canvas": canvas if wire.get("match_edit_enabled", True) else None})
+    plans = profile.scenes(project, {"canvas": canvas})
     film = plans[0].get("canvas")
     for note in (film or {}).get("notes", ()):
         if note["level"] == "block":

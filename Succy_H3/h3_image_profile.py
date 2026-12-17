@@ -11,7 +11,7 @@ except ImportError:
 import director_project as DP
 
 NAME = "MiniMax H3 Image"
-VERSION = 1
+VERSION = 3                     # D-771: fewer words. D-770: one paragraph of Subjects. In the writer's key: no answer of the old form comes back
 LIMITS = P.FAMILY_LIMITS[NAME]
 CAPS = P.caps_of(NAME)
 GUIDE = Path(__file__).with_name("systems") / "h3_image_explained.md"
@@ -28,13 +28,12 @@ def project_inputs(cast, chain):
     The input wires may be shared with a video Director. Never edit either.
     """
     import director_scene as S
-    from director_image import visual_request
+    from director_image import still_cast, visual_request
 
     visible = []
     for item in cast:
         if item["kind"] == "person":
-            item = {**item, "voice": None, "voices": [], "voice_note": "", "clip": None, "clips": [],
-                    "still": True}
+            item = {**item, "voice": None, "voices": [], "voice_note": "", "clip": None, "clips": []}
         if item["kind"] not in ("sound", "clip"):
             visible.append(item)
     scenes = []
@@ -50,7 +49,7 @@ def project_inputs(cast, chain):
         if sc["media"] and (original.get("enhance") or {}).get("pics"):
             sc["enhance"] = {"pics": True}
         scenes.append(sc)
-    return visible, scenes
+    return still_cast(visible), scenes
 
 
 def resolve(project):
@@ -131,7 +130,7 @@ def timing(scene):
 
 
 def prompt_format(scene):
-    fields = ["subject_definitions"] if scene["refs"] else []
+    fields = ["subject_definitions", "summary", "retention_analysis"] if scene["refs"] else []
     return {"fields": fields + ["detailed_description"], "format": "image"}
 
 

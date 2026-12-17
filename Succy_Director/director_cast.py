@@ -26,7 +26,7 @@ import time
 
 import director_llm as L
 from director_project import ACTORS, NAME, actor, canonical, video_subject
-from director_scene import CLIP_RULE, clip_timeline, clip_plan, clip_words
+from director_scene import CLIP_RULE, EDIT_CLIP, clip_timeline, clip_plan, clip_words
 
 VERSION = 1
 MAX_STACK_SLOTS = 16
@@ -505,9 +505,11 @@ def enhance_key(p, block, what):
     kind = p.get("subject_type", "Character")
     if p.get("still") and block == "images":
         from director_image import visual_question
-        q = visual_question(kind, p.get("sex"))
+        q = visual_question(kind, p.get("sex"), p.get("full", False), len(p.get("images") or ()))
     else:
         q = question(block, own=bool(sysm), sex=p.get("sex"), subject_type=kind)
+        if p.get("edited") and block == "images":           # D-772: the scene that reads this Video edits it
+            q += EDIT_CLIP
     what = what if kind == "Character" else [kind, what]
     return base_key(block, what, q + ("\n\n[system]\n" + sysm if sysm else "")), q
 
@@ -549,6 +551,7 @@ def notes_text(p, block, by_id):
         out = [f"What this clip is, in her words: {it['note'].rstrip('.')}."] if it.get("note") else []
         if it.get("focus"):
             out.append(f"Focus: {it['focus']}" + ("" if it["focus"][-1] in ".!?" else "."))
+            out += [L.HER_FOCUS] if p.get("edited") else []         # D-772: his eyes, if she asks for his eyes
         return " ".join(out)
     its = [by_id[i] for i in p.get("images") or [] if i in by_id]
     got = [f"Picture {k}: {it['note'].rstrip('.')}." for k, it in enumerate(its, 1) if it.get("note")]
@@ -559,6 +562,8 @@ def notes_text(p, block, by_id):
             out.append(f"Focus: {gfocus}" + ("" if gfocus[-1] in ".!?" else "."))
     else:
         out += [f"For picture {k}: {it['focus']}" + ("" if it["focus"][-1] in ".!?" else ".") for k, it in enumerate(its, 1) if it.get("focus")]
+    if p.get("still") and (p.get("global_focus") if _focus_mode_of(p, by_id) == "global" else any(it.get("focus") for it in its)):
+        out.append(L.HER_FOCUS)
     return " ".join(out)
 
 
@@ -643,14 +648,15 @@ def enhance_cast(wire, engines, servers, cache, *, read=None, notify=None, log=N
                     # One reading per distinct interval. Never use another scene's description as a fallback.
                     clip = by_id[p["clip"]]
                     seen = clip["scene_seen"] = {}
-                    readings = {}
+                    readings, edits = {}, windows.get(("edit", p["id"]), ())
                     for n, seconds in windows["cast", p["id"]].items():
-                        if seconds not in readings:
+                        ask = (seconds, n in edits)
+                        if ask not in readings:
                             scoped = {**by_id, p["clip"]: {**clip, "window_s": seconds}}
                             result = dict(row)
-                            _one(p, block, e, block_input(p, block, scoped), scoped, rl, engines, servers, cache, read, result, log)
-                            readings[seconds] = result
-                        seen[str(n)] = readings[seconds]["text"]
+                            _one({**p, "edited": True} if n in edits else p, block, e, block_input(p, block, scoped), scoped, rl, engines, servers, cache, read, result, log)
+                            readings[ask] = result
+                        seen[str(n)] = readings[ask]["text"]
                     if readings:
                         row = next((r for r in readings.values() if r["src"] == "llm"), next(iter(readings.values())))
                 elif block == "images" and not video_subject(p) and _split_of(p) == "each":
@@ -773,6 +779,8 @@ def peek(items, cache):
         else:
             what = block_input(p, b, by_id)
             hit = cache.get(enhance_key(p, b, what)[0]) if what else None
+            if what and not hit and b == "images" and video_subject(p):
+                hit = cache.get(enhance_key({**p, "edited": True}, b, what)[0])
             if what and b == "images" and not video_subject(p) and _split_of(p) == "each":  # D-743 / D-761: photo by photo
                 fm = _focus_mode_of(p, by_id)
                 p_eff = {**p, "focus_mode": fm} if "focus_mode" not in p else p

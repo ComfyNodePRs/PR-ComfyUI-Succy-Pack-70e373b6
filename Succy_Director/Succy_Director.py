@@ -155,7 +155,7 @@ class Succy_Director:
                 "engine_hears": ("SUCCY_LLM", {"lazy": True, "tooltip": "engine (hears) — a Succy LLM that hears: ✨ of the Scenes' audio. Unplugged = "
                                                           "the writer, if it hears; else no ✨ of audio."}),
                 "track": ("SUCCY_TRACK", {"lazy": True, "tooltip": "Master Audio Track (Succy - 🎵Audio Track): overrides slice durations, lyrics/notes, and Exclusive/Shared audio across Scenes."}),
-                "options": ("STRING", {"default": "{}", "tooltip": "Packed by the node: the model family, 🔒 Keep & edit of the prompts (yours, edited)."}),
+                "options": ("STRING", {"default": '{"succy_protocol": true}', "tooltip": "Packed by the node: the model family, 🔒 Keep & edit of the prompts (yours, edited)."}),
                 # D-752: the ring before the Model family menu (the menu itself is packed in `options`); unplugged = the menu
                 "family": (DOOR, {"forceInput": True, "tooltip": "The model family from a wire (a text or a combo): " + " / ".join(FAMILIES) + "."}),
             },

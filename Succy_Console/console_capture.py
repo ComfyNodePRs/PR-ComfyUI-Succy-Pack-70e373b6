@@ -200,6 +200,21 @@ class Tee:
             self.write(line)
 
 
+class _Listener(logging.Handler):
+    """ComfyUI's own words (got prompt, errors) go to the stream it bound at start, which another pack may have wrapped since:
+    they are heard at the logger, never through sys.stdout / stderr. A lady listens at the door, not at the chimney."""
+    def __init__(self, submit, level):
+        super().__init__(level)
+        self.submit = submit
+
+    def emit(self, record):
+        try:
+            tag = f"[{record.levelname}] " if record.levelno >= logging.WARNING else ""
+            self.submit(((tag + self.format(record))[-CAP:] + "\n", "log"))
+        except Exception:
+            pass
+
+
 class _Inbox:
     """Keep the freshest output even in a burst. Producers never wait for the parser."""
     def __init__(self):
@@ -242,11 +257,8 @@ def install(path):
         tee = Tee(original, channel, pending.submit)
         tee.capture = capture
         setattr(sys, channel, tee)
-        # ComfyUI already bound its logging handlers before loading custom nodes.
-        for handler in logging.getLogger().handlers:
-            if isinstance(handler, logging.StreamHandler) and handler.stream is original:
-                try:
-                    handler.setStream(tee)
-                except (AttributeError, OSError, ValueError):
-                    pass
+    root = logging.getLogger()
+    # as loud as the console itself: the root logger also lets through what only the detail file wants
+    shown = [h.level for h in root.handlers if isinstance(h, logging.StreamHandler) and not isinstance(h, logging.FileHandler)]
+    root.addHandler(_Listener(pending.submit, min(shown, default=logging.INFO)))
     return capture

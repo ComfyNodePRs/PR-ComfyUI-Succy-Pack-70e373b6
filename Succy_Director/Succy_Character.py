@@ -32,6 +32,7 @@ if HERE not in sys.path:
 import director_inputs as inputs
 import director_cast as C  # noqa: E402
 import director_media as M
+from director_image import still_cast  # noqa: E402
 from director_media import clip_of, from_input, save_images, save_voices  # noqa: E402,F401  (the tests reach them here too)
 import director_llm as L  # noqa: E402
 
@@ -148,7 +149,7 @@ class Succy_Subject:
         try:
             items = C.person(name, description, imgs, voices, clips, options, unique_id, auto_name=is_auto)
             C.add_to_cast(cast, items)                                   # the name check first: no call for a doomed Run
-            enh = C.peek([{**it, "still": True} for it in items] if still else items, cache())                                 # D-496 A: the Director asks, the face peeks
+            enh = C.peek(still_cast(items) if still else items, cache())                                 # D-496 A: the Director asks, the face peeks
             out = C.add_to_cast(cast, items)
         except (ValueError, L.LLMError) as e:
             raise ValueError(f"{_TAG} {e}")

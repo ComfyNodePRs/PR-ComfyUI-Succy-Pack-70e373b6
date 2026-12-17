@@ -91,7 +91,7 @@ def scenes(wire, canvas=None):
     project = wire.get("project") if isinstance(wire, dict) else None
     if not isinstance(project, dict) or not project.get("segments"):
         raise RuntimeError("Scene Bridge: the Director's wire has no scenes. Wire the Director's `run` output.")
-    pl = P.plan(project, {"exists": lambda f: True, "canvas": canvas if wire.get("match_edit_enabled", True) else None})
+    pl = P.plan(project, {"exists": lambda f: True, "canvas": canvas})
     prompts = wire.get("prompts") or []
     own = wire.get("scenes") if isinstance(wire.get("scenes"), list) else []     # the Scenes' own dicts (seed, ping pong)
     out = []

@@ -297,8 +297,11 @@ def build_project(cast_wire, scenes, settings=None, slots=None, *, preflight_onl
             # <Picture N> and <Subject N> stay); a newcomer comes after; one who left leaves no hole (the slots are positional)
             who = [x for x in who_prev if x in who] + [x for x in who if x not in who_prev]
         if still:
-            # Selection comes from the Scene, picture order from the Cast Stack.
-            who = [person["id"] for person in people if person["id"] in who]
+            # Selection comes from the Scene, picture order from the Cast Stack. A video gives nothing to a picture (D-785).
+            for c in people:
+                if c["id"] in who and DP.video_subject(c):
+                    mine.append(L.note("cast", "info", f"@{c['name']} is a video: a picture does not use it."))
+            who = [person["id"] for person in people if person["id"] in who and not DP.video_subject(person)]
         who_prev = who
         if preflight_only is not None:
             preflight_only.append(sc)
@@ -382,6 +385,8 @@ def build_project(cast_wire, scenes, settings=None, slots=None, *, preflight_onl
                     item[f] = m[f]
             if still and m.get("image_role") == "edit" and m.get("send") is not False:
                 item["image_role"] = "edit"
+                if m.get("focus"):
+                    item["focus"] = m["focus"]                  # D-771: her wish on the head or the gaze beats the photo
             p["cast"].append(item)
             role = m["role"]
             if m.get("send") is False:
@@ -439,11 +444,16 @@ def build_project(cast_wire, scenes, settings=None, slots=None, *, preflight_onl
         # D-424: a scene's references are its own (nothing inherited); its people come with their whole kit
         pics, out = pick_pictures(who, p, mine_refs["image"], slots["image"], off)
         if still:
+            # D-769: the photo to edit is always <Picture 1>, the Cast and the other references follow. Her canvas first, then the paint
+            source = {c["id"] for c in p["cast"] if c.get("image_role") == "edit"}
+            pics.sort(key=lambda x: x not in source)
             mode = "Text only" if sc.get("mode") == "Text only" or not pics else "Reference"
             DP.set_own(seg, "mode", mode)
             if mode == "Reference":
                 for i, pic in enumerate(pics, 1):
                     DP.set_own(seg, f"pic{i}", pic)
+            elif pics:                                  # D-771: Text only, her lit photos stay home and send their words
+                seg["words"] = [pid for pid in who if any(DP.ref_of(x)[0] == pid for x in pics)]
             if read:
                 seg["read"] = read
             continue
@@ -715,6 +725,7 @@ def clip_windows(cast_now, scenes, prof_mod, settings=None, slots=None, read=Non
         for p in subjects:
             mid = by_id[p["id"]].get("clip")
             lengths = out[("cast", p["id"])] = {}
+            edits = out[("edit", p["id"])] = set()              # D-772: the scenes that edit it
             if not mid:
                 continue
             length = by_id[mid].get("dur_s")
@@ -722,6 +733,8 @@ def clip_windows(cast_now, scenes, prof_mod, settings=None, slots=None, read=Non
                 ref = next((r for r in segment["refs"] if r.get("ref") == mid), None)
                 if ref:
                     lengths[n] = win(segment, length, edit=ref.get("clip_role") == "edit")
+                    if ref.get("clip_role") == "edit":
+                        edits.add(n)
                 elif any(x["ref"] == mid for x in project["segments"][n - 1].get("read", [])):
                     lengths[n] = length
     for i, m in want:
@@ -804,6 +817,12 @@ def enhance_all(cast_now, scenes, writer, eyes, ears, *, cache, server_of, notif
     if people and scenes:
         project, _ = build_project({"cast": cast_now}, scenes, settings, slots)
         used = _used_cast(project, scenes)
+    wordy = set()
+    if used and not (slots or {}).get("time", True):     # D-771: a still that gets no photo of a Subject gets all of its words
+        wordy = {pid for seg in project["segments"] for pid in seg.get("words", ())}
+        lit = {DP.ref_of(f["value"])[0] for seg in project["segments"] for k, f in seg["fields"].items() if k.startswith("pic") and f["value"]}
+        cast_now[:] = [{**c, "full": True} if c["id"] in wordy - lit else c for c in cast_now]
+        wordy &= lit
     cast_job = [("cast", None)] if people and (used is None or used) else []
     pics = [("scene", x) for x in asks if x[1] == "pics"]
     auds = [("scene", x) for x in asks if audio and x[0] not in muted and x[1] == "audio"]
@@ -841,6 +860,14 @@ def enhance_all(cast_now, scenes, writer, eyes, ears, *, cache, server_of, notif
                 scoped = (enhance_scene_looks(cast_now, scenes, eng, srv(eng) if eng else None, cache,
                                               slots=slots, settings=settings, log=log)
                           if L.SCENE_LOOKS else [])                     # D-621: one card = one outfit, no vision per subset
+                if wordy:                               # and with a photo in another scene: both texts, the face shows the short one
+                    more, long_rows = C.enhance_cast({"cast": [{**c, "full": True} if c["id"] in wordy else c for c in cast_now]},
+                                                     [eng] if eng else [], [srv(eng)] if eng else [], cache, log=log, windows=windows,
+                                                     only={c["name"].lower() for c in cast_now if c["id"] in wordy},
+                                                     role_map={"writer": None, "eyes": 0 if eng else None, "ears": None})
+                    looks = {c["id"]: c.get("look") for c in more["cast"] if c["id"] in wordy}
+                    cast_now[:] = [{**c, "look_full": looks[c["id"]]} if c["id"] in looks else c for c in cast_now]
+                    scoped = scoped + long_rows
                 people = [c for c in cast_now if c.get("kind") == "person"]
                 char_rows += rows
                 called = called or any(r["src"] == "llm" for r in rows + scoped)
@@ -1076,7 +1103,6 @@ def direct(cast_wire, chain, engine, *, profile=None, settings=None, story="", s
     cast_now = C.cast_of(cast_wire)
     if not caps.get("audio", True):
         track = ears = None
-    match_edit_enabled = succy_protocol is not False
     if not caps.get("time", True):
         cast_now, scenes = prof_mod.project_inputs(cast_now, scenes)
         for n, sc in enumerate(scenes, 1):
@@ -1244,9 +1270,6 @@ def direct(cast_wire, chain, engine, *, profile=None, settings=None, story="", s
     wire = {"version": VERSION, "project": proj, "profile": {"module": prof_mod.__name__, "settings": prof_set,
                                                             "name": getattr(prof_mod, "NAME", "")},
             "scenes": scenes, "prompts": prompts}
-    # D-757. A legacy workflow with no switch still follows its Edit.
-    if not match_edit_enabled and any((s.get("effective") or {}).get("edit_id") or s.get("edit_source") for s in plan):
-        wire["match_edit_enabled"] = False
     report = {"engines": ([{"model": engine.get("model") or "(first listed)", "kind": engine.get("kind"), "role": "writer",
                             "can": (engine.get("caps") or {}).get("kind", "?")}] if engine else []) + worked,
               "scene_enhance": {str(n): v for n, v in scene_rows.items()},

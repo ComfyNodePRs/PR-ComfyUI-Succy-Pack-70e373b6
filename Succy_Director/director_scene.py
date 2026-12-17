@@ -110,6 +110,10 @@ CLIP_RULE = ("A video clip comes as frames taken through it, each with its momen
              " with when it appears and when it disappears. Never say who a person is, which work the clip comes from or "
              "what it means. Describe each person by look and place in the frame, without a name. Whatever else the frames do "
              "not show stays uncertain: say that it is uncertain, never fill it in.")
+# D-772: the clip she edits reaches the video model whole. A blink caught by one frame in twelve became "her eyes close".
+EDIT_CLIP = (" The video model keeps this recording and repeats its performance by itself. Where a head is turned, its tilt, the gaze, "
+             "the eyelids, the mouth and the expression change faster than these frames can tell. Leave them out for everybody, at every "
+             "moment. Tell how hands, arms and bodies move, where they go and what they touch, each change with its moment.")
 _MENTION = re.compile(r"(?<![\w@<])@([A-Za-z_][\w-]*)")
 SCENE_TAG = re.compile(r"^(img_\d+|ref_clip_\d+|first_frame|last_frame|audio_\d+)$", re.I)   # D-424b: the scene's own files
 
@@ -479,6 +483,7 @@ def clip_timeline(moments, used_s, own, first=1):
 def _clip_question(want, moments, used, own):
     """D-746: the pictures' block with clips in it — every file by its @tag, the pictures numbered as they are sent (a clip
     = its frames, each with its moment), her note when she wrote one (never needed), then the clip principle and the format."""
+    import director_llm as L
     q = "Describe these files for a video model." + (" For a picture: who or what is in it, pose, framing, light, place; only "
                                                       "what is visible." if any(it["kind"] != "clip" for it in want) else "")
     entries, p = [], 0
@@ -496,6 +501,8 @@ def _clip_question(want, moments, used, own):
         entries.append(e)
     q += f" You get {len(want)} file{'s' if len(want) > 1 else ''} as {p} pictures, in this order: " + "; ".join(entries) + ". "
     q += CLIP_RULE
+    if source := edit_clip(want):
+        q += EDIT_CLIP if len(want) == 1 else f" For {source.get('tag') or source['port']} alone:{EDIT_CLIP}"
     q += (" Answer with one line per file, in the same order: the file's tag, a colon, then its description on that same line. "
           "No title, no preamble, no markdown." if own else
           " Answer with one line per file, in the same order: the file's tag, a colon, then its description on that same line: "
@@ -505,7 +512,33 @@ def _clip_question(want, moments, used, own):
         f = str(it.get("focus") or "").strip()
         if f:
             q += f" For {it.get('tag') or it['port']}: " + f + ("" if f[-1] in ".!?" else ".")
+            q += f" {L.HER_FOCUS}" if it is source else ""
     return q
+
+
+# D-771: the people of the photograph she edits, read alone. Asked with everything else, no eye ever saw a crooked smile.
+# Where they look is not asked: the photograph holds it, and what the eyes say of it ends up in the prompt.
+FACES = ("For every person in this photograph write one short sentence that starts with their place in the frame. Say where their "
+         "body leans, name the expression of the whole face and tell how the brows, the eyelids and the mouth make it. One reading only. "
+         "What cannot be seen clearly is uncertain. Name closed eyes, or eyes nearly closed, when they are so.")
+
+
+def faces_question(source):
+    """FACES with her own words on that photo: they win, as everywhere."""
+    import director_llm as L
+    note, focus = (str(source.get(k) or "").strip() for k in ("note", "focus"))
+    return (FACES + (f"\n\nWhat the photograph is, in her words: {note}" if note else "")
+            + (f"\n\n{focus}\n{L.HER_FOCUS}" if focus else ""))
+
+
+def edit_clip(want):
+    """The clip these files are an edit of, None when there is none or its ➜ sampler is off."""
+    return next((m for m in want if m["kind"] == "clip" and m.get("clip_role") == "edit" and m.get("send") is not False), None)
+
+
+def edit_photo(want):
+    """The Edit source among these files, None when there is none or its ➜ sampler is off."""
+    return next((it for it in want if it.get("image_role") == "edit" and it.get("send") is not False), None)
 
 
 def question(want, own=False, clock=None, still=False):
@@ -522,6 +555,10 @@ def question(want, own=False, clock=None, still=False):
             q += "Return one plain paragraph."
         else:
             q += "Return one line per file in input order. Begin each line with its supplied tag and a colon."
+        base = edit_photo(want)
+        if base:        # D-770: who takes somebody's place may take their clothes too, and the writer never sees the photo
+            q += (f" For every person in {base.get('tag') or base['port']} also give their place in the frame, the pose of their body "
+                  "and their clothing. Leave their head and their face out.")
         return q + "\n" + "\n".join(f"{name} {it.get('note') or ''} {it.get('focus') or ''}".strip()
                                     for name, it in zip(names, want))
     if FX_ASK and len(want) == 1 and want[0].get("fx") and kind == "voice":
@@ -628,6 +665,7 @@ def enhance_media(items, engine, server, cache, *, kinds, read=None, log=None, a
     sysm = str(system or "").strip()                      # D-437: another system = written again ("" = the key of before)
     face = media_base_key(want, system, scene_s, kinds, still=still, windows=used)
     sett = L.settings_of(engine or {})                    # D-436: another seed = written again ("" = the key of before)
+    source = edit_photo(want) if still else None
 
     def plan(ws):
         clips = [[it["hash"], float(it.get("in_s") or 0.0), used[it["port"]], len(moments[it["port"]]), mps[it["port"]]]
@@ -637,7 +675,8 @@ def enhance_media(items, engine, server, cache, *, kinds, read=None, log=None, a
         key = "scn:" + hashlib.sha256(canonical([[it["hash"] for it in ws], q, model] + ([sett] if sett else [])
                                                 + ([["system", sysm]] if sysm else [])
                                                 + ([["clock", clock]] if clock else [])
-                                                + ([["clips", clips]] if clips else [])).encode("utf-8")).hexdigest()[:32]
+                                                + ([["clips", clips]] if clips else [])
+                                                + ([["faces", faces_question(source)]] if source else [])).encode("utf-8")).hexdigest()[:32]
         return q, key, clips
     mp = (engine or {}).get("image_mp")
     while True:                                           # again only when a clip's frames could not be read: without it
@@ -682,12 +721,21 @@ def enhance_media(items, engine, server, cache, *, kinds, read=None, log=None, a
             return rows
         room = (((1024 + 768 * len(ask_w)) if sysm else 256 + 256 * len(ask_w))   # D-747: a clip's words grow with its seconds
                 + sum(2 * clip_words(c[2]) for c in clips))
-        try:
-            got = ask(server, model, q, parts) if ask else L.ask_with_system(
+        def look(q, parts):
+            return ask(server, model, q, parts) if ask else L.ask_with_system(
                 server, model, sysm, q, parts, max_tokens=room, temperature=0.3)
+        try:
+            got = look(q, parts)
+            faces = look(faces_question(source), [parts[ask_w.index(source)]]) if source else ""
         except L.LLMError as err:                # D-432 (her rule): the LLM said no = the workflow stops, nothing empty goes on
             raise L.LLMError(f"✨ {'audio' if sound else 'pictures'} of the scene: {err} The workflow stopped here.")
         got = "\n".join(" ".join(x.split()) for x in str(got).splitlines() if x.strip())
+        if source:                                        # what the second look saw goes on that photo's own line
+            seen, _notes = own_text([dict(it) for it in ask_w], kinds, got)
+            for r in seen:
+                if r["port"] == source["port"]:
+                    r["text"] = f"{r['text']} {' '.join(str(faces).split())}".strip()
+            got = kept_text(seen) if len(ask_w) > 1 else seen[0]["text"]
         cache.put(key, {"text": got, "model": model})
         cache.put(face, {"text": got, "model": model})    # D-496 A: the Scene's face, whatever model wrote it
         src = "llm"
@@ -721,15 +769,17 @@ def clip_windows(items, timing):
 
 def media_base_key(want, system, scene_s, kinds, still=False, windows=None):
     """The face may reuse only a description of the same interval. Keep the keys of blocks without clips."""
-    key = [[it["hash"] for it in want], "image" if still else "", str(system or "").strip(),
+    key = [[it["hash"] for it in want], ("faces" if edit_photo(want) else "image") if still else "", str(system or "").strip(),
            [str(it.get("focus") or "").strip() for it in want], float(scene_s or 0) if "sound" in kinds else 0.0,
            [float(it.get("start") or 0.0) for it in want if "sound" in kinds]]
     if any(m["kind"] == "clip" for m in want):
+        edit = edit_clip(want)
         if windows is None:
-            edit = next((m for m in want if m.get("clip_role") == "edit" and m.get("send") is not False), None)
             timed = h3_plan.edit_timing(edit.get("video_s"))[0] if edit else None
             windows = clip_windows(want, timed or h3_plan.timing(scene_s or 5, False))
         key.append([[float(m.get("in_s") or 0), round(windows.get(m["port"], 0), 3)] for m in want if m["kind"] == "clip"])
+        if edit:
+            key.append("edit")
     return "scnf:" + hashlib.sha256(canonical(key).encode("utf-8")).hexdigest()[:32]
 
 

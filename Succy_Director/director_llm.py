@@ -1267,6 +1267,8 @@ def speakers(project, scene, refs):
 # D-740: what a Subject that does not act is in the scene (a Creature acts: it is a person of the scene)
 ROLE_OF = {"Cloth": "an outfit worn in the scene", "Item": "a prop of the scene", "Background": "the background environment of the scene",
            "Style": "the visual and artistic style of the scene"}
+# D-771: her focus on a still joins the question. Asked to come first, it took the place of her whole outfit.
+HER_FOCUS = "Add this to everything asked above, leaving none of it out. Where the two differ, this wins."
 # A Style lit in a scene: how the whole picture is rendered, never what its photos show (one text for the video and the still writer)
 STYLE_RULE = ("A style subject governs only how the whole picture is rendered: its medium, texture, palette and light apply in one "
               "consistent way to every person, object and place of the scene alike. What its reference photos depict is not part "
@@ -2274,7 +2276,7 @@ def film_note(n, m, next_scene=None, people=(), attached=False, *, protocol=Fals
     how = ("HOW TO USE THE FILM: use the previous final shot only for attached continuity. Picture "
            + ("the set in 3D before you write: the carried frames already show where each person stands (keep it: never "
               "move anybody to the other side until a cut or a camera turning around them changes the view), where the camera is, what is behind them; " if attached else
-              "the set in 3D before you write: where each person stands (left / right, near / far, facing whom), where the "
+              f"the set in 3D before you write: where each person stands (left / right, near / far{'' if edit else ', facing whom'}), where the "
               "camera is, what is behind them; ")
            + ("the source recording decides what happens and how this scene ends, changed only where the current REQUEST asks. "
               "Actions, moods and gestures come from the source recording, changed only where THIS scene's REQUEST asks. " if edit else
@@ -4001,8 +4003,14 @@ EDIT_RULE = ("The source recording establishes the physical and temporal state o
              "it is not one of its subjects. Whatever the REQUEST replaces takes only its identity from the references: the light, the "
              "colour and the rendering of the image are those of the source recording, and the text says how that light falls on "
              "it. The light and the background of the reference photos never enter the target video. Movement, performance and "
-             "camera belong to the source recording for its whole duration: the text describes what was observed of them and "
-             "refers to the source recording for the rest, and it never declares still or absent what was not observed to be so.")
+             "camera belong to the source recording for its whole duration: the text describes what was observed of the camera and of "
+             "how hands, arms and bodies move, each change with its moment, and refers to the source recording for the rest, and it "
+             "never declares still or absent what was not observed to be so. Where a head is turned, its tilt, the gaze, the eyelids, the mouth and "
+             "the expression change faster than any observation, so no field says how they are at any moment, "
+             "nor that a mouth is closed because nobody speaks. Of whoever takes "
+             "somebody's place the text says once that all of these follow the person replaced in the source recording moment by "
+             "moment, with the same timing and the same intensity. Whoever the REQUEST leaves in the recording stays as they are in "
+             "it. What the REQUEST asks of a head, a gaze, a mouth or an expression, a spoken line included, wins and is told.")
 # D-749: the same principle where the writer pictures the scene (`hold:`)
 EDIT_HOLD = ("In this scene the final state is the one observed in the source recording, as the REQUEST changes it: write what was "
              "observed, and leave out what was not.")
