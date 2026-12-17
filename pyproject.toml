@@ -1,7 +1,7 @@
 [project]
 name = "comfyui-succy-pack"
 version = "0.2.0"
-description = "Succy Pack for ComfyUI: a film machine for MiniMax H3 video and MiniMax H3 Image stills (Director with sequential scene-by-scene writing and Succy Protocol, LLM writer, Succy Subject with 7 types (Character, Creature, Cloth, Item, Background, Style, Video), Cast Stack, Scenes with Video & Image Edit and animated GIFs, Scene Inspector, Scene Bridge / Collect with Match Edit, Memory RAM / Disk / Off, mute, and zoom/pan lightbox, Audio Track, Chain Upscale, H3 Hybrid, Model Patch), Console (live ComfyUI terminal with Ask LLM), live (no Queue) picture nodes (Load Image & Resize, Crop and Stitch, Primitive, Any switch, Preview Anything), Multi Math, Multi Parse, Pick Combo, Pause, Loops, Clean VRAM, Label and sexier reroutes. Built on a kit that survives frontend updates: instant Ctrl+Z without reloads, per-node undo, smart cache, RAM ceiling, resource monitor, and live Subgraph switches."
+description = "Film-machine nodes for ComfyUI: MiniMax H3 video and image Director, Cast and Scenes, live (no Queue) picture nodes, Console, Multi Math / Parse, loops and VRAM tools, on a kit that survives frontend updates."
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.10"
@@ -16,5 +16,5 @@ Repository = "https://github.com/succubus-vyper/ComfyUI-Succy-Pack"
 Support = "https://ko-fi.com/succubusvyper"
 
 [tool.comfy]
+PublisherId = "succubus"
 DisplayName = "Succy Pack"
-Icon = ""
